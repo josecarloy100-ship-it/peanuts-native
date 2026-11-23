@@ -85,6 +85,9 @@ list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_gpufloor.c)   # PEANUTS: the GPU c
 list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_amiibo.c)   # PEANUTS: amiibo placed from the app, for a game the player turned it on for (PN_AMIIBO below: dm/host/loader.c asks it first)
 list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_shaderwatch.c)   # PEANUTS: Smoother next start: the prewarm list's counts for the Peanuts tab (Bridge.shaderWatch)
 list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_local.c)   # PEANUTS: Peanuts Local, the room up to the app and the host's kick (Bridge.localRoom / localKick; peanuts_local.h)
+list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_opt.c)   # PEANUTS: the switches of the experimental optimizations, read from PN_OPTS (peanuts_opt.h)
+list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_mem.c)   # PEANUTS: the memory-pressure level for caches that can shrink (peanuts_mem.h)
+list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_bottleneck.c)   # PEANUTS: the classifier of what limits the frame rate (peanuts_bottleneck.h)
 # PEANUTS begin: the RomFS read straight from the player's dumps (DM_ROMFS=nsp:..., dm/peanuts/peanuts_nsp.h, DM_NSP_DIRECT below): the image over the dumps and
 # the three files of the importer that read them (keys, containers, NCA sections, AES, LZ4; dm/peanuts/import). Their AES and SHA paths for arm64 are picked at
 # run time and carry their own target attributes, so no file needs a flag for them; -O2 as the importer's own build (the cipher and the decoder are the cost of a read)
