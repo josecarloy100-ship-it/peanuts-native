@@ -801,7 +801,7 @@ coop-sec-hash: $(B)/t_coop_sec_hash
 # (hle_hid.c dm_pad_raw / dm_pad_gate), over t_hid.c's stand-ins. t_peanuts_host: dm/peanuts/peanuts.c's tick thread, presence, pad reads and guarded reads
 PN_ASIF = -D__ANDROID__=1 -D__aarch64__=1 -D_ASM_X86_SIGCONTEXT_H -include stdbool.h
 .PHONY: peanuts-host
-peanuts-host: $(B)/t_peanuts_stopworld $(B)/t_peanuts_padgate $(B)/t_peanuts_host $(B)/t_peanuts_frametime $(B)/t_peanuts_graph $(B)/t_peanuts_audiosync $(B)/t_peanuts_opt $(B)/t_peanuts_mem $(B)/t_peanuts_bottleneck $(B)/t_peanuts_pcsamp
+peanuts-host: $(B)/t_peanuts_stopworld $(B)/t_peanuts_padgate $(B)/t_peanuts_host $(B)/t_peanuts_frametime $(B)/t_peanuts_graph $(B)/t_peanuts_audiosync $(B)/t_peanuts_opt $(B)/t_peanuts_mem $(B)/t_peanuts_bottleneck $(B)/t_peanuts_pcsamp $(B)/t_peanuts_threads
 	$(B)/t_peanuts_stopworld
 	TMPDIR="$(abspath $(B))" $(B)/t_peanuts_padgate
 	$(B)/t_peanuts_host "$(abspath $(B))"
@@ -812,6 +812,7 @@ peanuts-host: $(B)/t_peanuts_stopworld $(B)/t_peanuts_padgate $(B)/t_peanuts_hos
 	$(B)/t_peanuts_mem
 	$(B)/t_peanuts_bottleneck
 	$(B)/t_peanuts_pcsamp
+	$(B)/t_peanuts_threads
 ifeq ($(shell uname -s),Linux)
 run: peanuts-host
 endif
@@ -843,6 +844,9 @@ $(B)/t_peanuts_bottleneck: t_peanuts_bottleneck.c ../../peanuts/peanuts_bottlene
 # t_peanuts_pcsamp: the program-counter sampler's aggregation and map lookup, and a live run of its timer (peanuts_pcsamp.c, DM_PC_SAMPLE)
 $(B)/t_peanuts_pcsamp: t_peanuts_pcsamp.c ../../peanuts/peanuts_pcsamp.c ../../peanuts/peanuts_pcsamp.h | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -o $@ t_peanuts_pcsamp.c -lpthread -lm
+# t_peanuts_threads: the thread placement table (DM_THREADS): its parsing, its matching by name and a live scan of the test's own threads (peanuts_threads.c)
+$(B)/t_peanuts_threads: t_peanuts_threads.c ../../peanuts/peanuts_threads.c ../../peanuts/peanuts_threads.h | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -o $@ t_peanuts_threads.c -lpthread
 # t_peanuts_syncstress: a hunt for lost wake-ups in hle_thread.c's waits and signals with real threads (single cases, then a storm of SYNC_SECS seconds; with --stops the
 # game is stopped and resumed throughout): make GAME=<id> peanuts-sync [SYNC_SECS=300] [SYNC_ARGS=--stops]. peanuts-sync-control builds the host's old condition
 # variable order (-DDM_TEST_CV_OLD_ORDER, a lost wake-up that is known) and passes when the test catches it
