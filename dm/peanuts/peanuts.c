@@ -39,6 +39,7 @@ typedef struct { uint64_t addr; uint64_t last; } cand_t;
 #include "peanuts_frametime.h"
 #include "peanuts_graph.h"
 #include "peanuts_audiosync.h"
+#include "peanuts_pcsamp.h"   // PEANUTS: DM_PC_SAMPLE
 #include <time.h>
 __attribute__((weak)) int nvn_game_fps(void);   // dm/gfx/nvn/hle_nvn.c: the game's own frame rate (60, 30 on present interval 2, or the host's cap)
 static void rt_tick(void);   // the companion runtime, below
@@ -298,6 +299,7 @@ static void refresh(void) {
 
 void peanuts_tick(void) {
     pn_ft_note();   // the frame time first: it runs whatever the rest of this tick does
+    pn_pcsamp_start_once();   // PEANUTS: the program-counter sampler, once, when DM_PC_SAMPLE asks for it
     pn_graph_frame();   // the overlay graph's new bar (peanuts_graph.c)
     { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); pn_as_frame((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, nvn_game_fps ? nvn_game_fps() : 60); }   // the game's pace for the audio output (peanuts_audiosync.c)
     g_frames++;

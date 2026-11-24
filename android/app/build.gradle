@@ -42,6 +42,8 @@ def nxMinSdk = (providers.gradleProperty('nxMinSdk').getOrElse('31') as int)
 if (nxMinSdk < 31 || nxMinSdk > 33) throw new GradleException("nxMinSdk must be 31, 32 or 33, not $nxMinSdk")
 // PEANUTS end
 def nxLabel = providers.gradleProperty('nxLabel').getOrElse(nxApp ? "Banana Native $nxApp" : '')
+def nxHostLto = providers.gradleProperty('nxHostLto').getOrElse('ON')   // PEANUTS: -PnxHostLto=OFF leaves ThinLTO of the host out (it is on at -O2 and above)
+if (!(nxHostLto ==~ /ON|OFF/)) throw new GradleException("nxHostLto must be ON or OFF, not $nxHostLto")   // PEANUTS
 def nxHostOpt = providers.gradleProperty('nxHostOpt').getOrElse('fast')   // PEANUTS: -PnxHostOpt=1|2|3|fast compiles the host's C at -O1 / -O2 / -O3 / -Ofast (the app's default is fast; the Mac unit tests stay at -O1)
 if (!(nxHostOpt ==~ /[123]|fast/)) throw new GradleException("nxHostOpt must be 1, 2, 3 or fast, not $nxHostOpt")   // PEANUTS
 def nxAppId = providers.gradleProperty('nxAppId').getOrElse(nxApp)   // PEANUTS: -PnxAppId=<suffix> (with -PnxApp=peanuts) installs a development build beside the Peanuts Native app, with its own data
@@ -434,10 +436,10 @@ android {
                 // PEANUTS: -PnxGenericHost=true builds one libnxhost.so/libnxlaunch.so that loads any of nxGames' profiles at
                 // run time, instead of a compiled-in pair per title - gated here, not on by default, so the per-title path (today's APK) stays available.
                 if (nxGenericHost) {
-                    arguments '-DNX_GENERIC_HOST=ON', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON', "-DNX_LSFG=${nxLsfg ? 'ON' : 'OFF'}", "-DNX_HOST_OPT=$nxHostOpt"
+                    arguments '-DNX_GENERIC_HOST=ON', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON', "-DNX_LSFG=${nxLsfg ? 'ON' : 'OFF'}", "-DNX_HOST_OPT=$nxHostOpt", "-DNX_HOST_LTO=$nxHostLto"
                     targets(*(['nxhost', 'nxlaunch', 'nxadreno', 'hook_impl', 'main_hook'] + (nxApp == 'peanuts' ? ['nximport'] : [])))
                 } else {
-                    arguments "-DNX_GAMES=${nxGames.join(',')}", '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON', "-DNX_LSFG=${nxLsfg ? 'ON' : 'OFF'}", "-DNX_HOST_OPT=$nxHostOpt"
+                    arguments "-DNX_GAMES=${nxGames.join(',')}", '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON', "-DNX_LSFG=${nxLsfg ? 'ON' : 'OFF'}", "-DNX_HOST_OPT=$nxHostOpt", "-DNX_HOST_LTO=$nxHostLto"
                     // a host and its shim per game, then the custom GPU drivers' loader and hooks (DM_VK_DRIVER)
                     targets(*(nxGames.collectMany { ["nxhost_$it".toString(), "nxlaunch_$it".toString()] } + ['nxadreno', 'hook_impl', 'main_hook'] + (nxApp == 'peanuts' ? ['nximport'] : [])))   // PEANUTS: the importer library
                 }
