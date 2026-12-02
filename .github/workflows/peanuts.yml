@@ -52,6 +52,7 @@ jobs:
           cmake --build "$RUNNER_TEMP/nximport" -j 4
           ctest --test-dir "$RUNNER_TEMP/nximport" --output-on-failure
       - name: Android game inventory and readiness regression tests
+        run: |
           python -m unittest -v dm/tools/tests/test_android_games.py
           python -m unittest -v dm/tools/tests/test_android_readiness.py
       - name: Module 1 architecture and compatibility gate
