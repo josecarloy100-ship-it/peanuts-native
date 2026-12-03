@@ -3080,6 +3080,20 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
                          e->draws++; e->inst += inst; if (ind) e->ind++; else e->verts += (double)(c > 0 ? c : 0) * inst; }
         ss_tick();
     }
+    // PEANUTS (I74): DM_VK_DRAW_LIST=<n> — the first n frames past the warm-up (vka_frame() > 10) list every draw
+    // the replay makes as one log line: the frame, the draw's number in it, the shader keys' hashes (what names the
+    // pipeline), the instances and the vertex or index count. The light capture an issue report attaches: the keys
+    // say which draws a frame is made of, and nothing of the state goes in, so the line stays small. Unset or 0: off
+    { int dlc = VKA_ENV("DM_VK_DRAW_LIST", 0);
+      if (dlc > 0) { uint64_t vka_frame(void); uint64_t f = vka_frame();
+        if (f > 10 && f <= 10 + (uint64_t)dlc) {
+            static uint64_t dl_f, dl_i;
+            if (f != dl_f) { dl_f = f; dl_i = 0; VLOG("draw list, frame %llu:", (unsigned long long)f); }
+            int32_t c = dw ? dw->count : di->count;
+            VLOG("  #%llu %016llx %016llx %016llx inst %u %s %d", (unsigned long long)++dl_i,
+                 sh[0] ? (unsigned long long)sh[0]->key : 0ull, sh[1] ? (unsigned long long)sh[1]->key : 0ull,
+                 sh[2] ? (unsigned long long)sh[2]->key : 0ull, inst, ind ? "ind" : "verts", c);
+        } } }
 
     PT(1);
     // The last draw's shaders' layout (layouts live as long as the device): the layout table's lock and hash a draw
