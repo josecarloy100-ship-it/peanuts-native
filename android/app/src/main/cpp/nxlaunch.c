@@ -58,6 +58,8 @@ void nxhost_motion_sens(float factor);
 #pragma weak nxhost_audio_route_changed
 #pragma weak nxhost_mem_trim   // PEANUTS (C14): Android's memory pressure -> the file-backed pools' pages back to the kernel
 #pragma weak nxhost_fps
+#pragma weak nxhost_scene_state   // PEANUTS (N3): 0 gameplay, 1 a scene switch just landed (vka_perf.c)
+int nxhost_scene_state(void);
 #pragma weak nxhost_overlay_set
 #pragma weak nxhost_overlay_state
 #pragma weak nxhost_presentation_deadline_set   // PEANUTS: active display's compositor queue lead
@@ -449,6 +451,11 @@ JNIEXPORT jboolean JNICALL Java_dev_nxnative_android_Native_fps(JNIEnv *env, jcl
     int r = nxhost_fps(v, n);
     (*env)->SetFloatArrayRegion(env, out, 0, n, v);
     return r ? JNI_TRUE : JNI_FALSE;
+}
+
+// PEANUTS (N3): the scene state (nxhost_scene_state): 0 gameplay, 1 a scene switch or load just landed (vka_perf.c's present-gap detection); 0 when this host has none
+JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_sceneState(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; return nxhost_scene_state ? nxhost_scene_state() : 0;
 }
 
 // The overlay's blocks for the present to draw into the game's images (nxhost_overlay_set): px a direct ByteBuffer of stride-byte rows (an ARGB_8888 bitmap's pixels), null

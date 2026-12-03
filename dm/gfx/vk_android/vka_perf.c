@@ -40,6 +40,7 @@ static APerformanceHintSession *g_s; static int g_state;   // 0 not tried, 1 usa
 enum { MAXT = 16 };
 static int32_t g_tid[MAXT]; static int g_nt, g_dirty;
 static int64_t g_target = 16666667;
+static _Atomic int64_t g_scene_until;   // PEANUTS (N3): CLOCK_MONOTONIC ns until the scene state ends (0: gameplay)
 
 static int avail(void) {
     if (g_state) return g_state > 0;
@@ -117,6 +118,21 @@ static int64_t span_target(double period_s, int pct) { (void)period_s; int64_t v
 uint64_t vka_floor_span_of(uint64_t f); uint64_t vka_frame_start_ns(uint64_t f); uint64_t now_ns(void);
 static void pace_tick(double period_s);
 void vka_perf_frame(double period_s) {
+    // PEANUTS (N3): the scene state's present-gap detection — a present whose wall gap to the last is far beyond the
+    // game's period (more than 4x it and more than 100 ms: a menu, a load, a scene switch) marks the state 1, and it
+    // stays 1 for a short while after (the load's own slow frames keep the mark fresh), then back to 0
+    {
+        static __thread int64_t gap_last;
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t now = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+        int64_t period_ns = (int64_t)(period_s * 1e9);
+        if (gap_last && period_ns > 0 && now - gap_last > period_ns * 4 && now - gap_last > 100000000ll) {
+            if (!atomic_load_explicit(&g_scene_until, memory_order_relaxed))
+                VLOG("scene switch: the present gap was %.0f ms (the scene state ends 1.5 s after the last one)", (now - gap_last) / 1e6);
+            atomic_store_explicit(&g_scene_until, now + 1500000000ll, memory_order_relaxed);
+        }
+        gap_last = now;
+    }
     pace_tick(period_s);
     if (period_s > 0.004 && period_s < 0.2) {   // the shortest period the game asked for (vka_dev.c vka_floor_period_ns)
         // PEANUTS: a period counts once 60 presents in a row asked for it (within 2 %): a single present at one vsync of a 120 Hz tick (8.3 ms) during a menu or a load
@@ -421,5 +437,16 @@ void mtl_gpu_extra(uint64_t f, char *out, size_t n) {
     if (g_tsq[q].f == f && g_tsq[q].state == 2 && g_tsq[q].s[0] && o < n) snprintf(out + o, n - o, "; %s", g_tsq[q].s);
     else if (g_tsq[q].f == f && g_tsq[q].state == 1 && o < n) snprintf(out + o, n - o, "; busiest threads: not read yet");
     pthread_mutex_unlock(&g_tsmu);
+}
+
+// PEANUTS (N3): the scene state (nxhost_scene_state, nxlaunch.c's weak JNI): 0 gameplay, 1 a scene switch or load
+// just landed — the present-gap detection above marked it within the last 1.5 s. The launcher reads it through
+// Native.sceneState (Android 13+: the system's game modes can give a load more performance and interfere less with
+// gameplay); a host without the Vulkan replay never defines it, and the JNI then answers 0
+int nxhost_scene_state(void) {
+    int64_t u = atomic_load_explicit(&g_scene_until, memory_order_relaxed);
+    if (!u) return 0;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec < u ? 1 : 0;
 }
 #endif

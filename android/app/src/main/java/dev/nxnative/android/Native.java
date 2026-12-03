@@ -95,6 +95,10 @@ final class Native {
      *  to the kernel (nxhost_mem_trim, DM_MEM_TRIM's level acts, 15 by default). The MiB given back; 0: nothing to give back, or this host has none (C14) */
     static native int memTrim(int level);
 
+    /** PEANUTS (N3): The scene state (nxhost_scene_state, vka_perf.c's present-gap detection): 0 gameplay, 1 a scene switch or load just landed — the launcher
+     *  reads it to tell the system (Android 13+: the game modes can give a load more performance and interfere less with gameplay). 0 when this host has none */
+    static native int sceneState();
+
     /** The overlay's frame rate (nxhost_fps): out[0] game frames a second, out[1] images presented a second, out[2] the game's frame time in ms, out[3] frame generation
      *  (0 off, 1 generating, 2 on and not generating, -1 unavailable), out[4] images per game frame, out[5] GPU ms a game frame (-1: none). False when stale (no present for 2.5 s) or not in this host. */
     static native boolean fps(float[] out);
