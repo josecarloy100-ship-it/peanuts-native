@@ -137,10 +137,19 @@ public final class ModsSection {
      * asks ({@link #waitText}; issue #514: the game without its code mods wrote over the modded game's save at its start). Anything unreadable: packDir
      */
     public static String packToPlay(android.content.Context c, String titleId, String gameDir, String packDir, Runnable notBuilt) {
+        return packToPlay(c, titleId, gameDir, packDir, notBuilt, false);
+    }
+
+    /**
+     * As {@link #packToPlay}, plain: a safe start (I70) asks for the game's own pack and never the build with mods — the variant is not deleted, only not run,
+     * so a mod that broke the start cannot run at all in safe mode. null still means "no answer yet" (the notBuilt runner decides), as above.
+     */
+    public static String packToPlay(android.content.Context c, String titleId, String gameDir, String packDir, Runnable notBuilt, boolean plain) {
         try {
             File p = normalPack(c, titleId, packDir == null || packDir.isEmpty() ? null : new File(packDir));
             if (p == null || !new File(p, "pack.tsv").isFile()) return packDir;
             packDir = p.getPath();   // the game's own pack, also when the list's entry named a variant's (normalPack)
+            if (plain) return packDir;
             File game = gameDir == null || gameDir.isEmpty() ? null : new File(gameDir);
             File home = ModRuntime.home(c, titleId, game, p.getParentFile());
             List<ModStore.Mod> codeMods = ModStore.enabledCodeMods(ModRuntime.mods(home, titleId));

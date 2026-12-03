@@ -1408,6 +1408,20 @@ public final class MainActivity extends Activity {
                 .setNegativeButton("Cancel", null).show();
     }
 
+    // PEANUTS begin: safe mode (I70/I13, android/README.md): the rung the crash-loop notice's Safe mode button asked for, pending for safeTitle's game
+    // only — a rung never rides another game's start, and startWithDriver spends it on the one safe start (GameActivity.safeRung)
+    private int safeRung;
+    private String safeTitle;
+
+    /** PEANUTS: safe mode's start: run this game once at the ladder's rung (the notice's question was asked already, ExitWatch.askSafe). The last
+     *  rung's pack without mods comes from launch's plain, as Play without mods' does */
+    void launchSafe(String titleId, int rung) {
+        for (Game g : Game.load(this)) {
+            if (g.titleId != null && g.titleId.equalsIgnoreCase(titleId)) { safeTitle = titleId; safeRung = Math.max(1, rung); launch(g); return; }
+        }
+    }
+    // PEANUTS end
+
     void launch(Game card) {
         final Game asked = card;   // PEANUTS: the card as asked for, before its edition switch: what Play without mods starts again (modsNotReady)
         if (needAccess(new File(card.gameDir))) return;
@@ -1426,8 +1440,8 @@ public final class MainActivity extends Activity {
         // normal pack. On and their build not ready (not made yet, or made by another version of the app): no start at all (issue #514: the game without its code
         // mods read the modded game's save and wrote over it at its start, before the first picture), but a question that says when the build is ready and offers
         // Play without mods after a warning (withoutMods: that one start of the normal pack)
-        boolean plain = withoutMods.remove(g0.gameDir), notBuilt[] = {false};
-        String modPack = dev.peanuts.settings.ModsSection.packToPlay(this, g0.titleId, g0.gameDir, g0.packDir, plain ? null : () -> notBuilt[0] = true);
+        boolean plain = safeRung >= SafeMode.RUNGS || withoutMods.remove(g0.gameDir), notBuilt[] = {false};   // PEANUTS: safe mode's last rung (I13) never runs a build with mods
+        String modPack = dev.peanuts.settings.ModsSection.packToPlay(this, g0.titleId, g0.gameDir, g0.packDir, plain ? null : () -> notBuilt[0] = true, plain);
         // ...and the same when the launcher's own check would refuse that pack (a variant built before the game was updated or rebuilt), in place of the "pack cannot
         // start" dialog, whose Prepare again makes the normal pack and never the variant
         Game gm = modPack == null || modPack.equals(g0.packDir) ? g0 : new Game(g0.titleId, g0.name, g0.gameDir, modPack, g0.used);
@@ -1570,6 +1584,7 @@ public final class MainActivity extends Activity {
     }
 
     private void start(Game g) {
+        if (g.titleId != null && g.titleId.equalsIgnoreCase(safeTitle)) { startWithDriver(g); return; }   // PEANUTS: safe mode (I13): the rung chose the driver already — no Turnip recommendation, no known-bad question
         // PEANUTS begin: recommend Turnip before a system-driver launch, or warn before a known bad driver build's, each with a one-launch bypass.
         if (GpuDriver.launchesSystem(this, g.titleId) && Readiness.customDriversFit(Prefs.facts(this, Recommend.SYSTEM))) {   // only where a custom driver can load: a Mali, Xclipse or PowerVR GPU has its system driver alone
             new PadFocus.Builder(this).setTitle("Turnip recommended")
@@ -1605,6 +1620,10 @@ public final class MainActivity extends Activity {
         Intent intent = new Intent(this, GameActivity.class).putExtra("title_id", g.titleId).putExtra("name", g.name).putExtra("game", g.gameDir).putExtra("pack", g.packDir);
         if (getIntent().getBooleanExtra("no_pause", false)) intent.putExtra("no_pause", true);
         if (getIntent().getBooleanExtra("show_when_locked", false)) intent.putExtra("show_when_locked", true);   // PEANUTS: a test run over the lock screen (GameActivity, issue #198)
+        if (safeRung > 0 && g.titleId != null && g.titleId.equalsIgnoreCase(safeTitle)) {   // PEANUTS: safe mode (I70/I13): this one start rides the ladder's rung; the next Play starts as it usually does
+            intent.putExtra(SafeLaunch.EXTRA, true); intent.putExtra(SafeLaunch.EXTRA_STEP, safeRung);
+            safeRung = 0; safeTitle = null;
+        }
         // PEANUTS begin: the title ID the list holds for this game. A card whose edition switch is on starts program 1 as a game of its own (Edition.forPlay: another
         // title ID, the same game folder), which the list does not hold: a shortcut, the way back to the game and a control command's Play name the list's entry
         String listId = g.titleId;

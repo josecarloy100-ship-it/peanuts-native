@@ -108,6 +108,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // This game's own host (libnxhost_<title ID>.so, with its profile compiled in): a game this APK has no profile for gets a sentence, not a crash
         String id = String.valueOf(getIntent().getStringExtra("title_id"));
+        // PEANUTS begin: safe mode (I70/I13, android/README.md): the crash-loop notice's Safe mode button rides safe/safe_step; this start runs one rung
+        // plainer (settingsEnv's overrides, start's skipped player lines), the rung tried is recorded for the next offer's sentences (SafeMode), and
+        // nothing of it is kept: the next Play starts as it usually does
+        safeRung = getIntent().getBooleanExtra(SafeLaunch.EXTRA, false) ? Math.max(1, getIntent().getIntExtra(SafeLaunch.EXTRA_STEP, SafeMode.RUNGS)) : 0;
+        if (safeRung > 0) SafeMode.noteRung(getFilesDir(), id, safeRung);
+        ExitWatch.safeStart(safeRung);   // the run's own record says which rung it began at (ExitWatch.noteSafePlayed)
+        // PEANUTS end
         // The run's exit record and the uncaught-exception handler (ExitWatch): first, so even a failure below reaches the launcher's notice. A new record only for a new run
         ExitWatch.game(this, id, getIntent().getStringExtra("name"), saved == null && !hostRunning);
         try {
@@ -669,6 +676,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private Profile.Render startRender;   // the render setting this run started with (settingsEnv), null for a game without a render_cfg row
     Profile.Render startRender() { return startRender; }
 
+    private int safeRung;   // PEANUTS: safe mode (I70/I13): the rung this start runs at (0: a usual start), from the crash-loop notice's offer (SafeLaunch)
+
     // The native run survives Activity recreation (attach); keep its launch timing mode too.
     private static boolean gameOwnedAtStart;
     boolean gameOwnedAtStart() { return gameOwnedAtStart; }
@@ -702,7 +711,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         // PEANUTS: DM_VK_TU_FLUSHALL=1 (a game option) is TU_DEBUG=flushall, added here with the option's line: Turnip reads TU_DEBUG once, at the process's first Vulkan
         // device (the readiness check's), so a setenv in the host comes too late; a TU_DEBUG line of env.txt or the game's settings comes later and wins
         if (env.contains("DM_VK_TU_FLUSHALL=1")) env.add("TU_DEBUG=flushall");
-        Lsfg.env(this, env);   // frame generation: the user's Lossless.dll and the settings
+        if (safeRung < 1) Lsfg.env(this, env);   // frame generation: the user's Lossless.dll and the settings   // PEANUTS: safe mode (I13) rung 1+ runs without it
         GameUpscaler.env(this, id, env);   // the Upscaler (Game settings, the in-game panel): the game's own upscaler and the present's scaling
         env.add(CrtFilter.line(this, id));   // PEANUTS: the CRT filter (Settings › Display, Game settings, the in-game panel; CrtFilter)
         if (Prefs.drsGame(id)) { int[] drs = Prefs.DRS[Prefs.drs(this, id)]; env.add("DM_DRS=" + drs[0] + "," + drs[1]); }   // dynamic resolution range (Prefs.DRS)
@@ -710,7 +719,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         // PEANUTS begin: a cap that starts a variant (Profile.fpsVariant: Animal Crossing: New Horizons' 60 fps speed fix) runs it only when the pack holds it complete
         // (Pack.variantReady: its code cuts matched this main build and its RomFS rows the player's files); else the game starts as it is, Game owned, and says why
         fpsVariantAtStart = null; fpsVariantMissing = false;
-        if (prof != null && prof.hasFpsVariant() && Prefs.limited(id) && fpsModeAtStart != FrameRateCaps.GAME_OWNED) {
+        if (safeRung < 1 && prof != null && prof.hasFpsVariant() && Prefs.limited(id) && fpsModeAtStart != FrameRateCaps.GAME_OWNED) {   // PEANUTS: safe mode (I13) never runs a variant's cap fix
             String fv = prof.fpsVariant(FrameRateCaps.limitRate(fpsModeAtStart, Prefs.displayMaxHz(getDisplay())));
             if (fv != null && pack != null && pack.variantReady(fv)) fpsVariantAtStart = fv;
             else if (fv != null) {   // PEANUTS: a cap without a variant of its own (Ys X: Nordics' 30; its 60 starts one) starts the game's own code at that cap, not Game owned
@@ -726,7 +735,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         // PEANUTS: a supported update may lack this game's reviewed FPSLocker plan.
         String mainBuild = BuildCheck.builds(pack).get("main");   // PEANUTS
         boolean hasFpsPlan = prof == null || prof.fpsLockerPlanMatches(mainBuild);   // PEANUTS
-        gameOwnedAtStart = !hasFpsPlan || Prefs.limited(id) && fpsModeAtStart == FrameRateCaps.GAME_OWNED;
+        gameOwnedAtStart = safeRung >= 1 || !hasFpsPlan || Prefs.limited(id) && fpsModeAtStart == FrameRateCaps.GAME_OWNED;   // PEANUTS: safe mode (I13): rung 1+ runs the game's own frame rate whatever the cap setting says
         if (!gameOwnedAtStart && prof != null && prof.threadTuningMatches(Build.MODEL, mainBuild)) env.add("DM_MAIN_HANDOFF_NOTIFY=1");   // PEANUTS
         if (prof != null && prof.fpsPlan120.isEmpty() && (!prof.fpsLocker.isEmpty() || !prof.fpsLockerPlan.isEmpty()) && !gameOwnedAtStart) env.add("DM_FPSLOCKER_INTERVAL=1");
         if (prof != null && hasFpsPlan && !prof.fpsLockerPlan.isEmpty()) env.add("DM_FPSLOCKER_PLAN=" + prof.fpsLockerPlan);   // PEANUTS: only pass a plan the loader can apply
@@ -757,6 +766,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (prof != null && prof.thermalCap) env.add("DM_THERMAL_CAP=1");   // PEANUTS: thermal_cap: rates above 30 hold 30 while the phone is hot (opt-in; an env.txt DM_THERMAL_CAP=0 comes later and wins)
         if (Prefs.steps(id) && Prefs.hold60(this, id)) env.add("DM_FPS_HOLD60=1");   // Hold 60 fps: one step a frame at the cap of 60 (the in-game panel changes it live)
         String gpuNote = GpuDriver.env(this, id, env);   // the game's GPU driver, else the main screen's (DM_VK_DRIVER)
+        if (safeRung >= 2) env.add("DM_VK_DRIVER=system");   // PEANUTS: safe mode (I13): rung 2+ runs the system's own driver, whatever the game or the main screen picked (later lines win)
         dev.peanuts.overlay.Hud.driver(GpuDriver.selected(this, id) != null ? GpuDriver.selected(this, id).label() : Readiness.driverWord(Prefs.facts(this, Recommend.SYSTEM)));   // PEANUTS: the overlay's DRV row
         String ts = Prefs.gpuTs(this, id);   // Game settings › GPU timing; unset: the profile's gpu_timestamps (a DM_NVN_GPU_TS line of env.txt or the game's own lines comes later and wins)
         if (ts != null) env.add("DM_NVN_GPU_TS=" + ts);
@@ -1023,17 +1033,20 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             int nupFd = PickedNup.is(this, game.getPath()) ? PickedNup.detachedFd(this, game) : -1;
             if (nupFd >= 0) romfs = PickedPath.forHost(romfs, game, nupFd);
             // The user's lines, read first: the paths the launcher sets cannot be changed by them (guard), but the test app's env-<id>.txt may name a test save folder (one game's file only: a global DM_SAVE would point every game at one save)
-            List<String> user = new ArrayList<>(guard(AdvancedSettings.lines(this, id, PROTECTED), "Advanced", false));   // Settings > Advanced and the game's Advanced switches: before env.txt, so its lines and the game's own win
-            List<String> envTxt = guard(userEnv(new File(files, "env.txt")), "env.txt", false);
+            // PEANUTS: safe mode (I13): the last rung runs none of the player's lines — no Advanced switches, no env.txt, no Extra environment, no env-<id>.txt;
+            // the game's own lines (its Game settings, settingsEnv) and the app's essentials stay, so the start is the app's defaults for that game
+            boolean noUserLines = safeRung >= SafeMode.RUNGS;
+            List<String> user = new ArrayList<>(noUserLines ? List.<String>of() : guard(AdvancedSettings.lines(this, id, PROTECTED), "Advanced", false));   // Settings > Advanced and the game's Advanced switches: before env.txt, so its lines and the game's own win
+            List<String> envTxt = noUserLines ? List.<String>of() : guard(userEnv(new File(files, "env.txt")), "env.txt", false);
             user.addAll(envTxt);   // diagnostic switches (every game: never DM_SAVE) (DM_SVC=1, DM_FS=1, ...), as the iPhone's Documents/env.txt
             user.addAll(guard(dev.peanuts.local.LocalStart.lines(this, id, LinkPlay.env(this, id)), "Link Play", false));   // Game settings › Link Play (before the typed lines, which win)   // PEANUTS: a Local start's lines in place of Link Play's (dev.peanuts.local.LocalStart, Play together)
-            List<String> extra = guard(envLines(Prefs.gameEnv(this, id)), "the game's settings", false);
+            List<String> extra = noUserLines ? List.<String>of() : guard(envLines(Prefs.gameEnv(this, id)), "the game's settings", false);
             user.addAll(extra);   // the game's own lines (its Game settings): after env.txt, so they win for this game
             List<String[]> fromFiles = new ArrayList<>();   // for the log's [adv] lines
             for (String l : envTxt) fromFiles.add(new String[] {l, "env.txt"});
             for (String l : extra) fromFiles.add(new String[] {l, "Extra environment"});
             advNotes = AdvancedSettings.notes(this, id, PROTECTED, fromFiles);
-            user.addAll(guard(userEnv(new File(files, "env-" + id + ".txt")), "env-" + id + ".txt", testApp()));   // and env-<title ID>.txt (adb), the same for one game
+            if (!noUserLines) user.addAll(guard(userEnv(new File(files, "env-" + id + ".txt")), "env-" + id + ".txt", testApp()));   // and env-<title ID>.txt (adb), the same for one game
             // the save is the application's: a program pack (a Switch 2 Edition's program 1, its pack.tsv's application row) keeps the game's save, as on the console;
             // its temp, logs and host are its own. So every start of it (the card's edition switch, a frontend, a shortcut) plays the same save
             String saveId = pack.application.isEmpty() ? id : pack.application;
