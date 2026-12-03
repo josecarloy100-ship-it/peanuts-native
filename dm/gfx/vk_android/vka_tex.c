@@ -3641,7 +3641,15 @@ static VkSampler sampler_of(const samp_par *p) {
     if ((uint32_t)g_nsamp >= V.props.limits.maxSamplerAllocationCount) { VRED_ONCE("guest sampler cache reached the device sampler limit (%u)", V.props.limits.maxSamplerAllocationCount); return VK_NULL_HANDLE; }
     int mip = p->minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST;
     float aniso = p->aniso > 1 ? (p->aniso < V.props.limits.maxSamplerAnisotropy ? p->aniso : V.props.limits.maxSamplerAnisotropy) : 1;
+    // PEANUTS (I44): DM_VK_MAX_ANISO=<n> (1..32, 0 or unset: off) — the anisotropy's cap the launcher applies on
+    // top of the game's and the device's: 16x down to 4x saves bandwidth with a small visual loss on the games
+    // whose samplers ask for the most (the device's own limit still rules)
+    { int acap = VKA_ENV("DM_VK_MAX_ANISO", 0); if (acap > 0 && aniso > acap) aniso = (float)acap; }
     float bias = p->lod_bias, bl = V.props.limits.maxSamplerLodBias; if (bias > bl) bias = bl; if (bias < -bl) bias = -bl;
+    // PEANUTS (I44): DM_VK_MIP_BIAS=<b> (in LODs, 0 or unset: off) — added to every sampler's mip LOD bias: a
+    // positive bias sharpens (the miplevels the shader picks come from a coarser level), a negative one softens;
+    // the device's own limit still rules
+    { double mb = VKA_ENVF("DM_VK_MIP_BIAS", 0.0); if (mb != 0.0) { bias = bias + (float)mb; if (bias > bl) bias = bl; if (bias < -bl) bias = -bl; } }
     int white = p->border[0] > 0.5f && p->border[3] > 0.5f, opaque = p->border[3] > 0.5f;
     VkSamplerCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         .magFilter = p->magf == NVN_MAG_FILTER_LINEAR ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
