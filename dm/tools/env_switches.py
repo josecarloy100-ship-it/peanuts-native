@@ -17,15 +17,16 @@ TABLE = REPO / 'docs/env_switches.tsv'
 VENDORED = REPO / 'dm/tools/env_switches_vendored.tsv'   # name<TAB>module: switches read by dm/third_party/<module>
 HEAD = 'name\tclass\tmeaning\n'
 CLASSES = ('player', 'path', 'switch', 'diagnostic', 'test')
-CODE = ('.c', '.m', '.h', '.inc', '.swift', '.py', '.sh', '.S', '.cpp', '.java')   # PEANUTS: .cpp, the companion runtime's sources (dm/peanuts/rt: DM_RT_VALUES); .java, the launcher's env.txt reader in GameActivity (DM_SUSTAINED_PERF and the 14 other names it compares a line against)
+CODE = ('.c', '.m', '.h', '.inc', '.swift', '.py', '.sh', '.S', '.cpp', '.java')   # PEANUTS: .cpp, the companion runtime's sources (dm/peanuts/rt: DM_RT_VALUES); .java, the launcher's env.txt parsing (GameActivity.java: DM_SUSTAINED_PERF and its siblings)
 NAME = r'(?:DM|DMSH_VK)_[A-Z0-9_]*[A-Z0-9]'   # the host's and tools' DM_* switches, and the Android shader build's DMSH_VK_* (vk_android_build.py)
-READ = r'(?:getenv\(|environ(?:\.get\(|\[))\s*["\'](' + NAME + r')["\']'   # a literal name in getenv(…), os.environ.get(…) or os.environ[…]
+# PEANUTS: one capture group, so the findall callers stay as they are. The prefixes are the reading idioms: getenv(…) / os.environ[…] in C and Python,
+# and the launcher's Java side parsing env.txt's keys with startsWith (GameActivity.java and its siblings: a switch only Java reads keeps its row)
+READ = r'(?:getenv\(|environ(?:\.get\(|\[)|startsWith\()\s*["\'](' + NAME + r')(?:["\']|=["\'])'
 
 
 def tracked():
     # android/app/src/main/cpp: the launcher's JNI shim (nxlaunch.c), which reads the game process's own switches (DM_TEST_CRASH)
-    # PEANUTS: android/app/src/main/java: the launcher reads its own env.txt lines there, and no getenv exists anywhere in the app
-    out = subprocess.run(['git', 'ls-files', 'dm', 'scripts', 'docs', 'README.md', 'android/app/src/main/cpp', 'android/app/src/main/java'], cwd=REPO, capture_output=True, text=True, check=True).stdout.split('\n')
+    out = subprocess.run(['git', 'ls-files', 'dm', 'scripts', 'docs', 'README.md', 'android/app/src/main/cpp', 'android/app/src/main/java'], cwd=REPO, capture_output=True, text=True, check=True).stdout.split('\n')   # PEANUTS: the launcher's Java side (env.txt parsing)
     return [p for p in out if p and 'third_party' not in p.split('/')]
 
 
@@ -49,7 +50,6 @@ def scan():
         if '/tests/' in p:   # a test's own switches only; the names in its fixtures are data
             found = re.findall(READ, text)
         elif p.endswith('.sh'): found = re.findall(r'\$\{?(' + NAME + r')\b', text) + re.findall(r'["\'](' + NAME + r')["\']', text)
-        elif p.endswith('.java'): found = re.findall(r'startsWith\(\s*["\'](' + NAME + r')=?["\']', text)   # PEANUTS: the launcher's env.txt reader — the names it compares a line against; no other quoted name in Java counts as a read
         else: found = re.findall(r'["\'](' + NAME + r')=?["\']', text)   # any quoted name: helpers such as envdir("DM_TEMP", …) read it for their caller
         # a numbered family, its name made with a printf format ("DM_ROMFS_PROGRAM_%d": one switch per program index), is the one switch <NAME>_<n>
         found += [n + '_<n>' for n in re.findall(r'["\'](' + NAME + r')_%[du]["\']', text)]
