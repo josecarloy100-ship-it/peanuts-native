@@ -641,8 +641,12 @@ static int nximport_write_nup_take_mode(const char *out_nup, const char **inputs
       free(vers); free(aoc);
       if (bad) goto out;
       j->prep_total = (long long)sum; }
+    if (base && !base->program[0]) {
+        if (!force_build) NX_FAIL("the base %s has no program NCA", base_title_id);
+        if (force_report) fprintf(force_report, "SKIPPED BASE: %s has no program NCA\n\n", leaf_of(base->c->path));
+        base = NULL;
+    }
     if (base) {
-        if (!base->program[0]) NX_FAIL("the base %s has no program NCA", base_title_id);
         if (!(base_prog = job_nca(j, base, base->program, base->program_sha, base->program_size))) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED BASE: %s\nReason: %s\n\n", leaf_of(base->c->path), nximport_last_error()); base = NULL; }
         if (base_prog) {
         int ex = nx_nca_find_section(base_prog, NX_FS_PFS0); base_rom = nx_nca_find_section(base_prog, NX_FS_ROMFS);
