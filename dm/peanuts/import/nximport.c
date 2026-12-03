@@ -601,10 +601,9 @@ int nximport_write_nup(const char *out_nup, const char **inputs, int n_inputs, c
     return nximport_write_nup_take(out_nup, inputs, n_inputs, base_title_id, NULL, progress, user);
 }
 
-int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
+static int nximport_write_nup_take_mode(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take, int force_build,
                        void (*progress)(void *user, const char *step, long long done, long long total), void *user) {
     Src *src = NULL; Job *j = NULL; int rc = -1; uint64_t base_tid;
-    const int force_build = getenv("NXIMPORT_FORCE_BUILD") && !strcmp(getenv("NXIMPORT_FORCE_BUILD"), "1");
     char force_report_path[1400] = {0}; FILE *force_report = NULL;
     if (!nx_keys.loaded) { nx_err("keys not loaded (nximport_keys)"); return -1; }
     if (parse_tid(base_title_id, &base_tid)) { nx_err("bad base title id %s", base_title_id ? base_title_id : "(null)"); return -1; }
@@ -734,6 +733,16 @@ fail:
     nx_ncz_thread_done();
     atomic_store(&nx_stop, 0);   // a Stop ends this import only
     return rc;
+}
+
+int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
+                       void (*progress)(void *user, const char *step, long long done, long long total), void *user) {
+    return nximport_write_nup_take_mode(out_nup, inputs, n_inputs, base_title_id, take, 0, progress, user);
+}
+
+int nximport_write_nup_take_force(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
+                       void (*progress)(void *user, const char *step, long long done, long long total), void *user) {
+    return nximport_write_nup_take_mode(out_nup, inputs, n_inputs, base_title_id, take, 1, progress, user);
 }
 
 // ---------------------------------------------------------------- firmware fonts
