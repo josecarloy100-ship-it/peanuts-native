@@ -94,6 +94,8 @@ int pn_opt_default(int i) { return i >= 0 && i < PN_OPT_COUNT ? k_def[i] : 0; }
 //   M_ARENA_MAX 2        at most two arenas instead of one per thread, less reserved and less duplicated metadata
 //   M_PURGE 0            purge on the next free instead of deferring (the default defers to a background thread)
 //   M_MADV_FREE off      release with MADV_DONTNEED: the pages go at once and read back zeroed
+// The newer Bionic headers (NDK r27+/r28, the scudo allocator) no longer declare M_ARENA_MAX or M_MADV_FREE, so each of the two calls
+// compiles only where its constant exists in <malloc.h>; M_PURGE is declared everywhere this builds (Bionic API 26+, glibc).
 #include <stdio.h>
 #if defined(__ANDROID__)
 #include <malloc.h>
@@ -103,12 +105,16 @@ int pn_alloc_tune(void) {
 #if defined(__ANDROID__)
     if (!pn_opt_enabled(PN_OPT_ALLOC_TUNE)) return 0;
     int changed = 0;
+#ifdef M_ARENA_MAX
     if (mallopt(M_ARENA_MAX, 2)) { changed = 1; printf("[peanuts] alloc_tune: M_ARENA_MAX=2 (two arenas, not one per thread)\n"); }
     else printf("[peanuts] alloc_tune: M_ARENA_MAX not taken by this Bionic\n");
+#endif
     if (mallopt(M_PURGE, 0)) { changed = 1; printf("[peanuts] alloc_tune: M_PURGE=0 (free purges at once, no deferred purge thread)\n"); }
     else printf("[peanuts] alloc_tune: M_PURGE not taken by this Bionic\n");
+#ifdef M_MADV_FREE
     if (mallopt(M_MADV_FREE, 0)) { changed = 1; printf("[peanuts] alloc_tune: MADV_FREE off (freed pages go back at once, not on pressure)\n"); }
     else printf("[peanuts] alloc_tune: M_MADV_FREE not taken by this Bionic\n");
+#endif
     fflush(stdout);
     return changed;
 #else
