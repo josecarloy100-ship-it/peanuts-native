@@ -222,6 +222,26 @@ static void pc_open_once(void) {
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
         if (sz > 32 && (data = malloc((size_t)sz)) && fread(data, 1, (size_t)sz, f) == (size_t)sz) n = (size_t)sz;
         fclose(f);
+        // PEANUTS (I69): the sidecar the save wrote beside the file (<file>.sha: its size and hash). A file that
+        // does not match it is damaged — truncated by a power loss mid-save, or bit-rotted — and a damaged cache is
+        // the kind that crashes a driver mid-deserialization: it is dropped here and the run starts empty (the next
+        // save replaces it). A file without a sidecar (saved before this check) is judged by its header alone
+        if (n) {
+            char hp[1100]; snprintf(hp, sizeof hp, "%s.sha", g_pc_path);
+            FILE *hf = fopen(hp, "rb");
+            if (hf) {
+                char hb[64]; size_t hn = fread(hb, 1, sizeof hb - 1, hf); hb[hn] = 0; fclose(hf);
+                unsigned long long sz = 0, h = 0;
+                if (hn && sscanf(hb, "%llu %llx", &sz, &h) == 2) {
+                    uint64_t got = fnv(data, n, 14695981039346656037ull);
+                    if ((size_t)sz != n || got != h) {
+                        VLOG("pipeline cache %s is damaged (its %s says %llu bytes %016llx, the file is %zu bytes %016llx): dropped, started empty", g_pc_path, hp, sz, h, n,
+                             (unsigned long long)got);
+                        unlink(g_pc_path); unlink(hp); free(data); data = NULL; n = 0;
+                    }
+                }
+            }
+        }
         // The header names the device: a cache of another driver is dropped here (the driver would ignore it too)
         uint32_t hl, ver, vendor, devid; uint8_t uuid[VK_UUID_SIZE];
         if (n) { memcpy(&hl, data, 4); memcpy(&ver, (uint8_t *)data + 4, 4); memcpy(&vendor, (uint8_t *)data + 8, 4); memcpy(&devid, (uint8_t *)data + 12, 4); memcpy(uuid, (uint8_t *)data + 16, VK_UUID_SIZE);
@@ -308,6 +328,13 @@ static void save_now(void) {
             char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", g_pc_path);
             if (pc_write_atomic(g_pc_path, tmp, d, n)) {   // PEANUTS(upstream-candidate): one close on every save path
                 g_saved_at = made; __atomic_store_n(&g_pc_bytes, n, __ATOMIC_RELAXED);   // PEANUTS: g_pc_bytes
+                // PEANUTS (I69): the file's size and hash beside it (<file>.sha) — the next run checks the file
+                // against them before the driver deserializes it, and drops a damaged one instead of crashing on it.
+                // Written whole or not at all; a sidecar that cannot be written is removed, and the next run judges
+                // the file by its header alone (as before this check)
+                char hp[1100], ht[1200]; snprintf(hp, sizeof hp, "%s.sha", g_pc_path); snprintf(ht, sizeof ht, "%s.sha.tmp", g_pc_path);
+                char htxt[64]; int hn = snprintf(htxt, sizeof htxt, "%zu %016llx\n", n, (unsigned long long)fnv(d, n, 14695981039346656037ull));
+                if (hn > 0 && !pc_write_atomic(hp, ht, htxt, (size_t)hn)) unlink(hp);
                 // Its stamp after it: the shaders it was read with that this library keeps, and those this run made. Written whole or not at all (a stamp that
                 // cannot be written is removed, and the next run starts empty)
                 char sp[1100], st[1200]; snprintf(sp, sizeof sp, "%s.lib", g_pc_path); snprintf(st, sizeof st, "%s.lib.tmp", g_pc_path);
