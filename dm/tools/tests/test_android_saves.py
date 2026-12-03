@@ -465,5 +465,29 @@ class HostDelta(unittest.TestCase):
     # PEANUTS end
 
 
+class ExperimentalBackupWiring(unittest.TestCase):
+    """PEANUTS (I17): the experimental options ride the start's stamp — cheats on backs the save up before the
+    session, turning them off backs up what the session wrote, and the same options again cost nothing. LauncherJvmTest
+    (test_saves_and_profiles) is the spec on the JVM; here the writer's side and the helpers' words."""
+
+    def test_the_store_knows_the_tail(self):
+        src = (REPO / 'android/app/src/main/java/dev/nxnative/android/SaveStore.java').read_text(encoding='utf-8')
+        self.assertIn('BEFORE_EXPERIMENTAL', src)
+        self.assertIn('static String expOf(String start)', src)
+        self.assertIn('static boolean sameBuild(String a, String b)', src)
+        self.assertIn('experimental options changed', src)   # Restore saves says why
+
+    def test_the_start_carries_the_options(self):
+        src = (REPO / 'android/app/src/main/java/dev/nxnative/android/GameActivity.java').read_text(encoding='utf-8')
+        self.assertIn('\\texp:cheats:', src)
+        i = src.index('\\texp:cheats:')
+        self.assertIn('Prefs.cheatsOn(this, id)', src[max(0, i - 400):i])   # the options this start runs with
+
+    def test_the_test_is_the_spec(self):
+        src = TEST.read_text(encoding='utf-8')
+        self.assertIn('PEANUTS (I17)', src)
+        self.assertIn('SaveStore.BEFORE_EXPERIMENTAL', src)
+
+
 if __name__ == '__main__':
     unittest.main()

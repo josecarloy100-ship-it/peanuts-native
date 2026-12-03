@@ -596,7 +596,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (!dev.peanuts.settings.ModsSection.codeModsOn(this, id, game, packDir)) return;   // games with code mods only (owner 2026-11-26)
         File shared = Prefs.backupsDir(game, saveId), appRoot = AppStorage.root(this);
         File backups = SaveZip.export(shared, appRoot, android.os.Environment.isExternalStorageManager() && SaveZip.writable(shared)) ? SaveZip.appBackups(appRoot, saveId) : shared;
-        String start = BuildConfig.VERSION_NAME + " " + BuildConfig.NX_COMMIT + "\t" + packDir.getAbsolutePath() + "\t" + save.getAbsolutePath();
+        java.util.Set<String> cheats = Prefs.cheatsOn(this, id);   // PEANUTS (I17): the experimental options this start runs with
+        String start = BuildConfig.VERSION_NAME + " " + BuildConfig.NX_COMMIT + "\t" + packDir.getAbsolutePath() + "\t" + save.getAbsolutePath()
+                + (cheats.isEmpty() ? "" : "\texp:cheats:" + String.join(",", new java.util.TreeSet<>(cheats)));   // the stamp's exp tail: a changed one backs the save up (SaveStore.beforeNewBuild)
         String note;
         try {
             List<SaveStore.Backup> made = SaveStore.beforeNewBuild(save, new ArrayList<>(UserSaveDirs.others(save).values()), backups,

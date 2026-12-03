@@ -323,6 +323,23 @@ public final class LauncherJvmTest {
             try { SaveStore.beforeNewBuild(s3, java.util.Collections.emptyList(), new File(bad, "bk"), "20261125-005000", stamp3, plain); check(false, "a backups folder that cannot be made fails"); }
             catch (IOException e) { check(!stamp3.exists(), "no backup made: the start is not noted, the next start tries again"); }
         }
+        // PEANUTS (I17): the experimental options ride the start's stamp — cheats on backs the save up before the session,
+        // turning them off backs up what the session wrote, and the same options again cost nothing
+        File s4 = save(new File(t, "exp-root"), "exp"), stamp4 = new File(t, "files/save-starts/exp-save.txt");
+        String base4 = "0.1.9 ccc\t/packs/040074A01BF12000\t" + s4.getAbsolutePath();
+        try (SaveStore.Lock l = SaveStore.lock(s4)) {
+            check(SaveStore.beforeNewBuild(s4, java.util.Collections.emptyList(), bk, "20261126-000100", stamp4, base4).size() == 1, "a new build: the save is backed up");
+            check(SaveStore.expOf(base4 + "\texp:cheats:fly,present-only").equals("cheats:fly,present-only") && SaveStore.expOf(base4).isEmpty()
+                    && SaveStore.sameBuild(base4 + "\texp:cheats:fly", base4) && !SaveStore.sameBuild(base4, "0.1.8 ddd\t/packs/x\t" + s4), "the stamp's helpers read the build part and the exp tail");
+            write(new File(s4, "slot0.bin"), "played on");
+            List<SaveStore.Backup> m4 = SaveStore.beforeNewBuild(s4, java.util.Collections.emptyList(), bk, "20261126-000200", stamp4, base4 + "\texp:cheats:fly");
+            check(m4.size() == 1 && m4.get(0).name.equals("20261126-000200" + SaveStore.BEFORE_EXPERIMENTAL), "cheats turned on: the clean save is backed up before the session");
+            check(SaveStore.when(m4.get(0).name).contains("experimental options changed"), "Restore saves says why");
+            check(SaveStore.beforeNewBuild(s4, java.util.Collections.emptyList(), bk, "20261126-000300", stamp4, base4 + "\texp:cheats:fly").isEmpty(), "the same options again: no backup");
+            write(new File(s4, "slot0.bin"), "played with the cheat on");
+            m4 = SaveStore.beforeNewBuild(s4, java.util.Collections.emptyList(), bk, "20261126-000400", stamp4, base4);
+            check(m4.size() == 1 && m4.get(0).name.equals("20261126-000400" + SaveStore.BEFORE_EXPERIMENTAL), "options turned off: what the session wrote is backed up too");
+        }
     }
     // PEANUTS end
 

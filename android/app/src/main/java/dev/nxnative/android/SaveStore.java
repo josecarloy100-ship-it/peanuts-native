@@ -743,7 +743,7 @@ final class SaveStore {
     static String when(String name) {
         if (!name.matches("\\d{8}-\\d{6}.*")) return name;
         String d = name.substring(0, 4) + "-" + name.substring(4, 6) + "-" + name.substring(6, 8) + " " + name.substring(9, 11) + ":" + name.substring(11, 13) + ":" + name.substring(13, 15);
-        return d + (name.contains(BEFORE_RESTORE) ? " (automatic, before a restore)" : name.contains(BEFORE_UPDATE) ? " (automatic, before the first start of a new build)" : "");   // PEANUTS: BEFORE_UPDATE
+        return d + (name.contains(BEFORE_RESTORE) ? " (automatic, before a restore)" : name.contains(BEFORE_UPDATE) ? " (automatic, before the first start of a new build)" : name.contains(BEFORE_EXPERIMENTAL) ? " (automatic, experimental options changed)" : "");   // PEANUTS: BEFORE_UPDATE, BEFORE_EXPERIMENTAL (I17)
     }
 
     // PEANUTS begin: a backup before the first start of a new build (issue #514). After an app update a game whose code mods' build was not made again started
@@ -756,16 +756,28 @@ final class SaveStore {
     // folders, each with its own lock) are backed up too. The stamp is written only when every backup was made, so a start that could not back up tries
     // again the next time. Returns the backups made, none when this start is of the same build as the last one
     static final String BEFORE_UPDATE = "-before-update";
+    static final String BEFORE_EXPERIMENTAL = "-before-experimental";   // PEANUTS (I17): the backup a changed experimental-options tail earns
+
+    /** The start line without its experimental-options tail: two starts of the same build differ only in the options they ran with (I17) */
+    static String buildOf(String start) { int i = start.indexOf("\texp:"); return (i < 0 ? start : start.substring(0, i)).trim(); }
+    /** Whether two start lines are of the same build (the experimental-options tail does not name a build) */
+    static boolean sameBuild(String a, String b) { return buildOf(a).equals(buildOf(b)); }
+    /** The experimental options a start ran with ("cheats:fly,present-only"), or "" without the tail */
+    static String expOf(String start) { int i = start.indexOf("\texp:"); return i < 0 ? "" : start.substring(i + 5); }
 
     static List<Backup> beforeNewBuild(File save, List<File> others, File backups, String name, File stamp, String start) throws IOException {
         List<Backup> made = new ArrayList<>();
         String last = null;
         try { if (stamp.isFile()) last = new String(Files.readAllBytes(stamp.toPath()), StandardCharsets.UTF_8).trim(); } catch (IOException e) { /* backed up again */ }
         if (start.trim().equals(last)) return made;
+        // PEANUTS (I17): the same build with a different experimental-options tail (cheats turned on or off between the
+        // starts) backs the save up too — the clean save when the options turn on, what the session wrote when they turn
+        // off — under a name of its own, so Restore saves says why
+        String suffix = last != null && sameBuild(start, last) && !expOf(start).equals(expOf(last)) ? BEFORE_EXPERIMENTAL : BEFORE_UPDATE;
         if (hasFiles(save) || hasFiles(device(save))) {
-            if (!sameAsNewest(save, backups)) made.add(backupLocked(save, backups, name + BEFORE_UPDATE));
+            if (!sameAsNewest(save, backups)) made.add(backupLocked(save, backups, name + suffix));
         }
-        for (File o : others) if (hasFiles(o) && !sameAsNewest(o, backups)) made.add(backup(o, backups, name + BEFORE_UPDATE));
+        for (File o : others) if (hasFiles(o) && !sameAsNewest(o, backups)) made.add(backup(o, backups, name + suffix));
         File p = stamp.getParentFile();
         if (p != null && !p.isDirectory() && !p.mkdirs()) throw new IOException("cannot create " + p);
         File tmp = new File(stamp.getPath() + ".tmp");
