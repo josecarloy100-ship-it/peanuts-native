@@ -4,6 +4,9 @@
 name: build-apk
 
 on:
+  push:
+    branches:
+      - fix/robust-xci-nsp-import-force-build
   workflow_dispatch:
     inputs:
       games:
