@@ -97,9 +97,7 @@ JNIEXPORT jint JNICALL Java_dev_peanuts_importer_Native_writeNupForce(JNIEnv *en
         NxTake take = { update, in + n, w };
         Cb c = { env, cb, NULL };
         if (cb) { jclass k = (*env)->GetObjectClass(env, cb); c.on = (*env)->GetMethodID(env, k, "on", "(Ljava/lang/String;JJ)V"); if (!c.on) { (*env)->ExceptionClear(env); c.cb = NULL; } }
-        setenv("NXIMPORT_FORCE_BUILD", "1", 1);
-        rc = nximport_write_nup_take(o, in, n, b, &take, c.cb ? jprogress : NULL, &c);
-        unsetenv("NXIMPORT_FORCE_BUILD");
+        rc = nximport_write_nup_take_force(o, in, n, b, &take, c.cb ? jprogress : NULL, &c);
         for (int i = 0; i < n + w; i++) { cfree(env, js[i], in[i]); if (js[i]) (*env)->DeleteLocalRef(env, js[i]); }
     }
     free(in); free(js); cfree(env, out, o); cfree(env, base, b); return rc;
