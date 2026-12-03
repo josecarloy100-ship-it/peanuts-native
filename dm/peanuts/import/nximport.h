@@ -54,6 +54,9 @@ NXIMPORT_API int nximport_write_nup(const char *out_nup, const char **inputs, in
 typedef struct NxTake { long long update; const char *const *without; int n_without; } NxTake;
 NXIMPORT_API int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
                         void (*progress)(void *user, const char *step, long long done, long long total), void *user);
+// Explicit best-effort mode: skips unreadable input containers and writes a sidecar report; does not imply playability.
+NXIMPORT_API int nximport_write_nup_take_force(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
+                        void (*progress)(void *user, const char *step, long long done, long long total), void *user);
 // The writer's reader threads (decrypt + decompress run in parallel; the .nup is the same whatever the count): n <= 0 = automatic (the NXIMPORT_THREADS
 // environment variable if set, else the online CPUs capped at 6). Set before nximport_write_nup; about 256 MiB of buffers are in flight whatever n.
 NXIMPORT_API void nximport_set_threads(int n);
