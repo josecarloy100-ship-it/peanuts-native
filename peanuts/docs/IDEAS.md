@@ -53,6 +53,7 @@ before checking `env_switches.tsv`.
 |------|--------|-------|--------|
 | The host's own C at -O2 or -O3 (it is -O1, as the Mac host; only the Vulkan replay is -O2) | Gradle `-PnxHostOpt=2\|3`, CMake `-DNX_HOST_OPT`, workflow input `host_opt` | `android/host/CMakeLists.txt` | built; **not measured**. A build-time A/B: install the -O1, -O2 and -O3 builds side by side (different `app_id`) and compare the frame times and the audio |
 | Memory level reader, bottleneck classifier, `PN_OPTS` | `PN_OPTS` | `dm/peanuts/peanuts_*.c` | unit tested on a PC, not wired (see above) |
+| I17 the host's allocator shaped so freed memory goes back sooner (Bionic `M_ARENA_MAX 2`, `M_PURGE 0`, MADV_FREE off) | `PN_OPTS=alloc_tune` | `dm/peanuts/peanuts_opt.c` `pn_alloc_tune`, called from `nxhost_main` | landed and wired (Android only); **not measured** — compare with and without `PN_OPTS=alloc_tune` using `peanuts/scripts/compare_master_logs.py` |
 
 ## Real gaps found (not in the host)
 

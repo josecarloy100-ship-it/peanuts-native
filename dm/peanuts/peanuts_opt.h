@@ -8,7 +8,8 @@
 // X(ID, "name", default_on, what it is). Keep the ideas' numbers from IDEAS.md in the last field
 #define PN_OPT_LIST(X) \
     X(MEM_WATCH,  "mem_watch",  0, "ideas 11, 60: read the memory pressure (PSI, else /proc/meminfo) and give a level that caches shrink on") \
-    X(BOTTLENECK, "bottleneck", 0, "ideas 72, 73: classify the late frames as CPU, GPU or present limited")
+    X(BOTTLENECK, "bottleneck", 0, "ideas 72, 73: classify the late frames as CPU, GPU or present limited") \
+    X(ALLOC_TUNE, "alloc_tune", 0, "idea 17: shape the host's Bionic allocator (M_ARENA_MAX 2, M_PURGE 0 so the next free purges at once, MADV_FREE off) so freed memory goes back to the system sooner")
 
 typedef enum {
 #define X(id, name, def, doc) PN_OPT_##id,
@@ -27,3 +28,8 @@ int pn_opt_set(const char *name, int on);
 const char *pn_opt_name(int i);
 const char *pn_opt_doc(int i);
 int pn_opt_default(int i);
+
+// PEANUTS (idea 17): applies the ALLOC_TUNE option to this process's allocator. Android-only: Bionic's mallopt knobs; on other
+// platforms it does nothing and returns 0. Call once, early (the host does it from nxhost_main, before the guest starts).
+// Returns 1 when it changed something, 0 when the option is off or the platform has nothing to tune.
+int pn_alloc_tune(void);
