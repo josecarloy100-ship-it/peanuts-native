@@ -606,10 +606,10 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
     Src *src = NULL; Job *j = NULL; int rc = -1; uint64_t base_tid;
     const int force_build = getenv("NXIMPORT_FORCE_BUILD") && !strcmp(getenv("NXIMPORT_FORCE_BUILD"), "1");
     char force_report_path[1400] = {0}; FILE *force_report = NULL;
-    if (force_build) { snprintf(force_report_path, sizeof force_report_path, "%s.force-report.txt", out_nup ? out_nup : "peanuts"); force_report = fopen(force_report_path, "wb"); if (force_report) fprintf(force_report, "Peanuts Native Force Build report\\nMode: best-effort container recovery\\nA generated NUP is not proof that the game is playable.\\n\\n"); }
     if (!nx_keys.loaded) { nx_err("keys not loaded (nximport_keys)"); return -1; }
     if (parse_tid(base_title_id, &base_tid)) { nx_err("bad base title id %s", base_title_id ? base_title_id : "(null)"); return -1; }
     if (n_inputs < 1 || !inputs) { nx_err("no inputs"); return -1; }
+    if (force_build) { snprintf(force_report_path, sizeof force_report_path, "%s.force-report.txt", out_nup ? out_nup : "peanuts"); force_report = fopen(force_report_path, "wb"); if (force_report) fprintf(force_report, "Peanuts Native Force Build report\\nMode: best-effort container recovery\\nA generated NUP is not proof that the game is playable.\\n\\n"); }
     if (!(src = calloc((size_t)n_inputs, sizeof *src)) || !(j = calloc(1, sizeof *j))) { nx_err("out of memory"); goto out; }
     for (int i = 0; i < n_inputs; i++) src[i].c.fd = -1;
     j->progress = progress; j->user = user;
