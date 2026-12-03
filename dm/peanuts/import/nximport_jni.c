@@ -87,6 +87,24 @@ JNIEXPORT jint JNICALL Java_dev_peanuts_importer_Native_writeNup(JNIEnv *env, jc
     free(in); free(js); cfree(env, out, o); cfree(env, base, b); return rc;
 }
 
+
+JNIEXPORT jint JNICALL Java_dev_peanuts_importer_Native_writeNupForce(JNIEnv *env, jclass cls, jstring out, jobjectArray inputs, jstring base, jlong update, jobjectArray without, jobject cb) {
+    const char *o = cstr(env, out), *b = cstr(env, base); int n = inputs ? (*env)->GetArrayLength(env, inputs) : 0, w = without ? (*env)->GetArrayLength(env, without) : 0, rc = -1;
+    // the inputs' strings, then the left-out add-ons'
+    const char **in = calloc((size_t)(n + w) + 1, sizeof *in); jstring *js = calloc((size_t)(n + w) + 1, sizeof *js);
+    if (o && b && in && js) {
+        for (int i = 0; i < n + w; i++) { js[i] = (*env)->GetObjectArrayElement(env, i < n ? inputs : without, i < n ? i : i - n); in[i] = cstr(env, js[i]); }
+        NxTake take = { update, in + n, w };
+        Cb c = { env, cb, NULL };
+        if (cb) { jclass k = (*env)->GetObjectClass(env, cb); c.on = (*env)->GetMethodID(env, k, "on", "(Ljava/lang/String;JJ)V"); if (!c.on) { (*env)->ExceptionClear(env); c.cb = NULL; } }
+        setenv("NXIMPORT_FORCE_BUILD", "1", 1);
+        rc = nximport_write_nup_take(o, in, n, b, &take, c.cb ? jprogress : NULL, &c);
+        unsetenv("NXIMPORT_FORCE_BUILD");
+        for (int i = 0; i < n + w; i++) { cfree(env, js[i], in[i]); if (js[i]) (*env)->DeleteLocalRef(env, js[i]); }
+    }
+    free(in); free(js); cfree(env, out, o); cfree(env, base, b); return rc;
+}
+
 JNIEXPORT jint JNICALL Java_dev_peanuts_importer_Native_firmwareFonts(JNIEnv *env, jclass cls, jstring dir, jstring out) {
     const char *d = cstr(env, dir), *o = cstr(env, out); int rc = d && o ? nximport_firmware_fonts(d, o) : -1;
     cfree(env, dir, d); cfree(env, out, o); return rc;
