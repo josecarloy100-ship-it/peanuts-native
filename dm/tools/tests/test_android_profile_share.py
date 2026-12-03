@@ -32,5 +32,40 @@ class ProfileShareJvm(unittest.TestCase):
             self.assertTrue(r.stdout.strip().endswith('ok'), r.stdout)
 
 
+class SharingWiring(unittest.TestCase):
+    """PEANUTS (N28): the sharing UI — the rows in the game's Advanced section, the export through the share sheet,
+    the import through the system's file picker, applied to this game only, and a text of another app version or game
+    reads as empty (ProfileShare.parse). The format itself is the JVM test above."""
+
+    def setUp(self):
+        self.ui = (APP / 'src/main/java/dev/nxnative/android/ProfileShareUi.java').read_text(encoding='utf-8')
+        self.prefs = (APP / 'src/main/java/dev/nxnative/android/Prefs.java').read_text(encoding='utf-8')
+        self.gs = (APP / 'src/main/java/dev/nxnative/android/GameSettings.java').read_text(encoding='utf-8')
+        self.main = (APP / 'src/main/java/dev/nxnative/android/MainActivity.java').read_text(encoding='utf-8')
+
+    def test_the_rows(self):
+        self.assertIn('"Share profile"', self.gs)
+        self.assertIn('"Import profile"', self.gs)
+        self.assertIn('ProfileShareUi.share(a, g)', self.gs)
+        self.assertIn('ProfileShareUi.importProfile(a, g)', self.gs)
+
+    def test_the_export(self):
+        self.assertIn('Prefs.exportProfile(a, g.titleId', self.ui)
+        self.assertIn('Intent.ACTION_SEND', self.ui)
+        self.assertIn('createChooser', self.ui)
+
+    def test_the_import(self):
+        self.assertIn('ACTION_OPEN_DOCUMENT', self.ui)
+        self.assertIn('ProfileShare.parse(text, BuildConfig.VERSION_NAME)', self.ui)   # another app version reads as empty
+        self.assertIn('Prefs.importProfile(a, g.titleId, parsed)', self.ui)
+        self.assertIn('REQUEST_IMPORT', self.main)   # the pick's result reaches the page
+
+    def test_the_prefs_side(self):
+        self.assertIn('static String exportProfile(Context c, String titleId, String note)', self.prefs)
+        self.assertIn('static int importProfile(Context c, String titleId', self.prefs)
+        self.assertIn('GAME_SETTINGS', self.prefs)   # the known keys gate the import
+        self.assertIn('BuildConfig.VERSION_NAME', self.prefs)   # the text names this app's version
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -243,6 +243,38 @@ final class Prefs {
         e.commit();
     }
 
+    // ---- PEANUTS (N28) begin: the game's settings as text (ProfileShare) — share the file a player can send, import one back ----
+
+    /** The game's own stored settings (the GAME_SETTINGS keys that have a value, plus the option rows), as a text: ProfileShare.write */
+    static String exportProfile(Context c, String titleId, String note) {
+        SharedPreferences sp = of(c);
+        java.util.Map<String, String> out = new java.util.LinkedHashMap<>();
+        for (String k : GAME_SETTINGS) if (sp.contains(gameKey(k, titleId))) out.put(k, sp.getString(gameKey(k, titleId), ""));
+        Profile p = Profile.of(titleId);
+        if (p != null) for (Profile.Option opt : p.options) { String k = "opt_" + opt.env; if (sp.contains(gameKey(k, titleId))) out.put(k, sp.getString(gameKey(k, titleId), "")); }
+        return ProfileShare.write(BuildConfig.VERSION_NAME, titleId, note, out);
+    }
+
+    /** Applies a parsed profile's settings to the game (the game's own keys only, whatever the text carries); returns how many were written */
+    static int importProfile(Context c, String titleId, java.util.Map<String, String> parsed) {
+        if (parsed == null || parsed.isEmpty()) return 0;
+        SharedPreferences.Editor e = of(c).edit();
+        int n = 0;
+        for (java.util.Map.Entry<String, String> row : parsed.entrySet()) {
+            String k = row.getKey(), v = row.getValue();
+            if (k == null || k.isEmpty() || k.equals("app") || k.equals("game") || k.equals("note")) continue;   // the header's own rows
+            if (k.startsWith("opt_") && k.length() > 4) { e.putString(gameKey(k, titleId), v); n++; continue; }
+            boolean known = false;
+            for (String s : GAME_SETTINGS) if (s.equals(k)) { known = true; break; }
+            if (!known) continue;   // a setting this app does not know is left out
+            e.putString(gameKey(k, titleId), v);
+            n++;
+        }
+        e.commit();
+        return n;
+    }
+    // ---- PEANUTS (N28) end ----
+
     // ---- Recommended settings per phone (game.tsv recommend rows: Recommend). Computed at each read, never stored: a release that changes a recommendation reaches every
     // player who did not set that setting for the game. The game's own value wins, then the recommendation, then the main screen's default, then the built-in one ----
 

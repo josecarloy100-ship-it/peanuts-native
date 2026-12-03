@@ -333,6 +333,9 @@ final class GameSettings {
                 .says("Busy threads off the small cores", "Android places the threads"));
         advanced.add(new Ui.Setting(a, "⏸️", "Pause on return", null).toggle(a, Prefs.pauseOnReturn(a, id), (b, on) -> Prefs.pauseOnReturn(a, id, on))
                 .says("Back from the background: paused until a tap", "Back from the background: runs at once"));
+        // PEANUTS (N28): this game's settings as a shareable file, and one back in
+        advanced.add(new Ui.Setting(a, "📤", "Share profile", v -> ProfileShareUi.share(a, g)).note("This game's settings as a text file to send or keep").chevron(a));
+        advanced.add(new Ui.Setting(a, "📥", "Import profile", v -> ProfileShareUi.importProfile(a, g)).note("A profile text file applied to this game (same app version)").chevron(a));
         Ui.Setting advRow = new Ui.Setting(a, "🛠️", "Advanced switches", null).chevron(a);   // every switch for this game, by area, with search (AdvancedPage.java)
         advRow.view.setOnClickListener(v -> AdvancedPage.show(a, id, g.name, again));
         advRow.value(AdvancedSettings.count(a, id) == 0 ? "Search every switch; each starts at Auto" : AdvancedSettings.count(a, id) + " set");
