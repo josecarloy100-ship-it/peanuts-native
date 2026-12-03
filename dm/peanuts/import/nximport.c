@@ -609,14 +609,14 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
     if (!nx_keys.loaded) { nx_err("keys not loaded (nximport_keys)"); return -1; }
     if (parse_tid(base_title_id, &base_tid)) { nx_err("bad base title id %s", base_title_id ? base_title_id : "(null)"); return -1; }
     if (n_inputs < 1 || !inputs) { nx_err("no inputs"); return -1; }
-    if (force_build) { snprintf(force_report_path, sizeof force_report_path, "%s.force-report.txt", out_nup ? out_nup : "peanuts"); force_report = fopen(force_report_path, "wb"); if (force_report) fprintf(force_report, "Peanuts Native Force Build report\\nMode: best-effort container recovery\\nA generated NUP is not proof that the game is playable.\\n\\n"); }
+    if (force_build) { snprintf(force_report_path, sizeof force_report_path, "%s.force-report.txt", out_nup ? out_nup : "peanuts"); force_report = fopen(force_report_path, "wb"); if (force_report) fprintf(force_report, "Peanuts Native Force Build report\nMode: best-effort container recovery\nA generated NUP is not proof that the game is playable.\n\n"); }
     if (!(src = calloc((size_t)n_inputs, sizeof *src)) || !(j = calloc(1, sizeof *j))) { nx_err("out of memory"); goto out; }
     for (int i = 0; i < n_inputs; i++) src[i].c.fd = -1;
     j->progress = progress; j->user = user;
     if (progress) progress(user, "probe", 0, 0);
     for (int i = 0; i < n_inputs; i++) {
-        if (nx_container_open(&src[i].c, inputs[i])) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED INPUT: %s\\nReason: %s\\n\\n", inputs[i], nximport_last_error()); continue; }
-        if (nx_container_titles(&src[i].c, &src[i].ts, &src[i].n)) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED CONTENT TABLE: %s\\nReason: %s\\n\\n", inputs[i], nximport_last_error()); free(src[i].ts); src[i].ts = NULL; src[i].n = 0; nx_container_close(&src[i].c); src[i].c.fd = -1; }
+        if (nx_container_open(&src[i].c, inputs[i])) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED INPUT: %s\nReason: %s\n\n", inputs[i], nximport_last_error()); continue; }
+        if (nx_container_titles(&src[i].c, &src[i].ts, &src[i].n)) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED CONTENT TABLE: %s\nReason: %s\n\n", inputs[i], nximport_last_error()); free(src[i].ts); src[i].ts = NULL; src[i].n = 0; nx_container_close(&src[i].c); src[i].c.fd = -1; }
     }
     for (int i = 0; i < n_inputs; i++) j->cap += src[i].n;
     if (j->cap < 1) j->cap = 1;
@@ -730,7 +730,7 @@ fail:
         free(j->dirs); free(j->files); free(j->pool); free(j->idx); free(j->shamap); free(j->basefiles); free(j);
     }
     if (src) { for (int i = 0; i < n_inputs; i++) { free(src[i].ts); nx_container_close(&src[i].c); } free(src); }
-    if (force_report) { if (rc == 0) fprintf(force_report, "\\nRESULT: NUP written. Review skipped-input entries above; runtime compatibility is not guaranteed.\\n"); else fprintf(force_report, "\\nRESULT: build failed; no usable NUP was produced.\\n"); fclose(force_report); }
+    if (force_report) { if (rc == 0) fprintf(force_report, "\nRESULT: NUP written. Review skipped-input entries above; runtime compatibility is not guaranteed.\n"); else fprintf(force_report, "\nRESULT: build failed; no usable NUP was produced.\n"); fclose(force_report); }
     nx_ncz_thread_done();
     atomic_store(&nx_stop, 0);   // a Stop ends this import only
     return rc;
