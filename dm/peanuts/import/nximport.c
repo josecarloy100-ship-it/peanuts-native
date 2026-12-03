@@ -674,16 +674,14 @@ static int nximport_write_nup_take_mode(const char *out_nup, const char **inputs
                 // relocations must then all point into the update's own data. One that points into the base is refused here, before the check below would
                 // read it and call the update damaged
                 if (nx_nca_set_base(pn, ro, base_rom >= 0 ? base_prog : NULL, base_rom)) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: cannot attach its BKTR base\nReason: %s\n\n", t->version, nximport_last_error()); continue; }
-                if (base_rom < 0) { const NxBktr *b = pn->sec[ro].bktr;   // PEANUTS
-                    for (uint32_t r = 0; r < b->nr; r++) if (!b->r[r].patch && b->r[r].end > b->r[r].virt)
-                        NX_FAIL("the update v%u reads parts of the base game's RomFS, and the base %s has no RomFS: the base is not the one this update was made for", t->version, base_title_id); }
+                if (base_rom < 0) { const NxBktr *b = pn->sec[ro].bktr; int needs_base = 0; for (uint32_t r = 0; r < b->nr; r++) if (!b->r[r].patch && b->r[r].end > b->r[r].virt) needs_base = 1; if (needs_base) { if (!force_build) NX_FAIL("the update v%u reads parts of the base game's RomFS, and the base %s has no RomFS: the base is not the one this update was made for", t->version, base_title_id); if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: BKTR requires a base RomFS that is absent\n\n", t->version); continue; } }
                 // the patched image against the update's own hash levels (an NCZ was checked whole already): what the update carries and what it maps from the
                 // base, as the writer reads it. The base's bytes are checked against the base's levels on the way (bktr_read), so each file is named for its own
                 // PEANUTS: over a base with no RomFS every byte it checks is the update's own
                 if (!j->ncz[j->nncas - 1]) { char what[320]; title_what(t, what, sizeof what); if (nx_sec_verify(pn, ro, what)) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: BKTR content verification failed\nReason: %s\n\n", t->version, nximport_last_error()); continue; } }
             }
-            NxNode *exefs = ex >= 0 ? nx_pfs0_tree(pn, ex) : NULL; if (ex >= 0 && !exefs) goto out;
-            NxNode *romfs = ro >= 0 ? nx_romfs_tree(pn, ro) : NULL; if (ro >= 0 && !romfs) { nx_node_free(exefs); goto out; }
+            NxNode *exefs = ex >= 0 ? nx_pfs0_tree(pn, ex) : NULL; if (ex >= 0 && !exefs) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: cannot read ExeFS\nReason: %s\n\n", t->version, nximport_last_error()); continue; }
+            NxNode *romfs = ro >= 0 ? nx_romfs_tree(pn, ro) : NULL; if (ro >= 0 && !romfs) { nx_node_free(exefs); if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: cannot read RomFS\nReason: %s\n\n", t->version, nximport_last_error()); continue; }
             if (add_pkg(j, t, 1, t->title_id, t->version, exefs, romfs)) goto out;
             j->pk[j->npk - 1].flags = base ? 0 : 1;
         } else {
@@ -691,7 +689,7 @@ static int nximport_write_nup_take_mode(const char *out_nup, const char **inputs
             if (!t->data[0]) { if (!force_build) NX_FAIL("add-on %016llx has no data NCA", (unsigned long long)t->title_id); if (force_report) fprintf(force_report, "SKIPPED DLC %016llx: no data NCA\n\n", (unsigned long long)t->title_id); continue; }
             NxNca *dn = job_nca(j, t, t->data, t->data_sha, t->data_size); if (!dn) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED DLC %016llx: %s\nReason: %s\n\n", (unsigned long long)t->title_id, leaf_of(t->c->path), nximport_last_error()); continue; }
             int ro = nx_nca_find_section(dn, NX_FS_ROMFS); if (ro < 0) { if (!force_build) NX_FAIL("add-on %016llx has no RomFS", (unsigned long long)t->title_id); if (force_report) fprintf(force_report, "SKIPPED DLC %016llx: no RomFS section\n\n", (unsigned long long)t->title_id); continue; }
-            NxNode *romfs = nx_romfs_tree(dn, ro); if (!romfs) goto out;
+            NxNode *romfs = nx_romfs_tree(dn, ro); if (!romfs) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED DLC %016llx: cannot read RomFS\nReason: %s\n\n", (unsigned long long)t->title_id, nximport_last_error()); continue; }
             if (add_pkg(j, t, 2, t->title_id, t->version, NULL, romfs)) goto out;
         }
     }
