@@ -267,6 +267,19 @@ adb shell 'f=/sdcard/Android/data/dev.nxnative.android/files/env.txt; printf "DM
 
 Start from a fresh copy of the seed save ([Saves](#saves)). Measured on the PNM-N49 (2026-11-02, `am start` to the mark): 49.2 s with `DM_KEYS=15:A*38/2`, 44.7, 49.3 and 50.4 s with `DM_FASTBOOT=1`. The presses take about 3 s off the time from the first present to the level load (23.2 s → 20.2-20.5 s); the run-to-run spread of the rest is as large. What is left is the game's ([the game's note](../dm/games/040074A01BF12000/README.md#boot-android)): the first present 6-9 s after start, the autosave notice before the title (about 15 s, takes no input), the title and the save's menus (about 4 s) and the level load (18-21 s, 0 new pipelines; `DM_FS=1`'s `[fs]` lines put the host's open and read time at about 3 s of it)
 
+## Which commit made it worse (bisect)
+
+`peanuts/scripts/bisect_commits.py` (I75) runs the scenario of [Fast test runs](#fast-test-runs) half-way through a range of commits: each commit gets its own APK (`-PnxAppId=bs-<commit>`, its own data folder on the phone), is installed, run for `--seconds` with the same `--keys`, and its master log compared with the reference (the oldest commit of the range) by the metric of `--metric` (the N26's: `present_fps_mean`, `p95_ms_worst`, `pss_mean`, …). The commit that worsens it more than `--worse` % is the first suspect; the report names it and the last good commit before it:
+
+```sh
+python3 peanuts/scripts/bisect_commits.py --title 040074A01BF12000 \
+    --game /storage/emulated/0/Switch2/DonkeyKongBananza \
+    --from v0.1.7 --to HEAD --metric present_fps_mean --worse 10 \
+    --keys '15:A*38/2' --seconds 120 --reps 1 --cooldown 90
+```
+
+It needs the adb on the PC and the game's dump on the phone (the same `--game` path for every APK: each `bs-<commit>` app gets the game added once before its runs). The walk: the reference runs first (a build that fails there stops the bisect, exit 2), the newest commit runs second (if it did not worsen, the range is clean, exit 0), then the classic bisect between the two — a commit that does not build or does not run counts as bad. Exit 3 means it found the first suspect; `--resume <report.json>` keeps the steps already run and only runs the missing ones. Each APK is uninstalled after its runs (`--keep-installed` keeps them; `--keep-apks` keeps the APKs in `<out>/apk/`). The worktrees it creates live in `<out>/work` (remove them with `git worktree remove` when done).
+
 ## Live control
 
 While the game runs, an agent can change the replay's switches, take screenshots and read frame statistics without restarting it: the launcher sets `DM_CTL=<app files>/ctl.txt` (`/sdcard/Android/data/dev.nxnative.android/files/ctl.txt`), the host reads each line appended to it within 100 ms (`dm/host/hle_hid.c`, the Mac's `DM_CTL`; on Android it starts at the file's end, so an old run's lines are not replayed), and `android/tools/nxctl.sh` appends a line with adb and prints the log lines that answer it (`[vk] ctl: …`):

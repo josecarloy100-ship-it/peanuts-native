@@ -65,7 +65,9 @@ the risk.
 
 The remaining ideas (per-pass GPU timestamps, command buffer reuse, shadow map reuse, instancing of similar draws, per-pass resolution, variable rate shading, texture
 recompression, auto-tuner, crash auto-bisect, soak test, image regression, one-tap report, and so on) are **planned**. Before any of them is started, search
-`docs/env_switches.tsv`, `docs/reference/rendering.md` and the `vka_*` files: several will turn out to exist.
+`docs/env_switches.tsv`, `docs/reference/rendering.md` and the `vka_*` files: several will turn out to exist. The performance half of the auto-bisect landed as I75
+(`peanuts/scripts/bisect_commits.py`: half-way through a commit range, each commit in its own APK, run by the same scripted scenario, compared by the master-log
+metric; crash auto-bisect remains planned).
 
 ## Blocked or deferred
 
