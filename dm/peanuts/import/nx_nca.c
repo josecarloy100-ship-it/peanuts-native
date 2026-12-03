@@ -928,8 +928,17 @@ int nx_container_titles(NxContainer *c, NxTitle **out, int *count) {
         t.title_id = u64(b); t.version = u32(b + 8); int type = b[0xC]; uint16_t ext = u16(b + 0xE), cc = u16(b + 0x10);
         t.kind = type == 0x80 ? 0 : type == 0x81 ? 1 : type == 0x82 ? 2 : -1;
         t.app_id = t.kind == 0 ? t.title_id : (ext >= 8 && cf->size >= 0x28 ? u64(b + 0x20) : 0);
+        // The CNMT declares both the extended-header length and the number of content records.
+        // Do not silently accept a truncated table: doing so can make a valid NCA appear to be
+        // missing from the title and later be reported as an incomplete game.
+        if ((uint64_t)ext > cf->size - 0x20 ||
+            (uint64_t)cc > (cf->size - 0x20 - (uint64_t)ext) / 0x38) {
+            nx_err("%s: %s: CNMT content table is truncated (header %u, records %u, file %llu bytes)",
+                   c->path, e->name, ext, cc, (unsigned long long)cf->size);
+            free(b); nx_node_free(root); nx_nca_close(&m); goto fail;
+        }
         for (uint32_t k = 0; k < cc; k++) {
-            size_t ro = 0x20 + ext + 0x38 * k; if (ro + 0x38 > cf->size) break;
+            size_t ro = 0x20 + (size_t)ext + 0x38 * (size_t)k;
             const uint8_t *r = b + ro; int ct = r[0x36];
             // a record: the content's SHA-256 (0x20), its NCA id (0x10), its size (6 bytes), its type
             uint64_t sz = 0; for (int q = 5; q >= 0; q--) sz = sz << 8 | r[0x30 + q];
