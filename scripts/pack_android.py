@@ -10,7 +10,20 @@
 #                a boot stub's main), collected into <work>/android-nro/ and rewritten like the modules; the host maps what nro.tsv lists (loader.c preload_nros). Not in pack.tsv's
 #                modules row: the launcher checks those against the dump's own files, and an NRO is not one
 #   build_src.sha256, rewrite_<module>.log
+#   build_src.sha256, rewrite_<module>.log
+#   checksums.tsv  every file above, one line each: relpath, sha256, size — what Prepare wrote, so the launcher tells a pack that changed after Prepare (a truncated
+#                copy, a bad write, bit rot) before the game runs instead of mid-play (PackIntegrity.java at a start; write_checksums here, refresh_manifest when
+#                --code-only updated the pack in place). A pack from before this has no manifest and is not checked
 #   scene_res/<preset>/<RomFS path>, scene_res.tsv   for a profile with scene_scale_palette rows: the game's dynamic resolution palette rewritten, one RomFS overlay folder per
+#                scene_scale row and per res_preset row with a floor or fixed scene (dm/tools/scene_res.py), which the launcher's Resolution passes as DM_ROMFS_OVERLAY; made from the dump's own RomFS
+#   cheats/<build>.txt   the profile's Atmosphère-format cheat files (game.tsv cheats rows; place_cheats), for the launcher's Game settings › Cheats; not in the rewrite key
+# The RomFS is not in the pack (the app gives the host <game folder>/<romfs> as DM_ROMFS) and neither is anything else of the dump but the rewritten code.
+# The game may be a NUP file instead of a folder (android/NUP.md): its packages are read in place (pack_dump.scan, dm/tools/nup.py), the modules and the RomFS are
+# named `<name>.nup:update/<version>/...` (or `:base/...`), the DLC `<name>.nup:addon/<title ID>/romfs`, and pack.tsv's paths are relative to the folder holding the file.
+# Writes <game folder>/../<title ID>-work/android-pack/ unless --out names another folder. A repeat run keeps modules whose inputs are unchanged.
+# Needs Python with Capstone 5 and lz4 (pyproject.toml, dependency group android-pack). Packs are for the user's own phone: never commit or share one.
+# The shader library: <work>/android-shaders/lib/v-<V>/ is reused when its inputs.tsv names this game and its profile's current inputs (a full build writes it last);
+# otherwise it is buil#   scene_res/<preset>/<RomFS path>, scene_res.tsv   for a profile with scene_scale_palette rows: the game's dynamic resolution palette rewritten, one RomFS overlay folder per
 #                scene_scale row and per res_preset row with a floor or fixed scene (dm/tools/scene_res.py), which the launcher's Resolution passes as DM_ROMFS_OVERLAY; made from the dump's own RomFS
 #   cheats/<build>.txt   the profile's Atmosphère-format cheat files (game.tsv cheats rows; place_cheats), for the launcher's Game settings › Cheats; not in the rewrite key
 # The RomFS is not in the pack (the app gives the host <game folder>/<romfs> as DM_ROMFS) and neither is anything else of the dump but the rewritten code.
@@ -1306,6 +1319,81 @@ def place_cheats(g, out):
     if files: print(f'cheats: {", ".join(f.name for f in files)} into {d}')
 
 
+# PEANUTS begin: N30 — the pack's checksums (checksums.tsv), so the launcher detects a pack that changed after Prepare before the game runs
+CHECKSUMS = 'checksums.tsv'
+
+
+def sha256_file(f):
+    h = hashlib.sha256()
+    with open(f, 'rb') as fh:
+        for b in iter(lambda: fh.read(1 << 20), b''): h.update(b)
+    return h.hexdigest()
+
+
+def pack_files(out):
+    """Every file of the pack, for checksums.tsv: the pack step's own output (the modules and their tables, the keys, the manifests, the shader library, the overlays,
+    the cheats, the rewrite's logs). Skips the manifest itself, the .partial files a rename goes through, and the rewrite's transient folders (.rewrite-<module>,
+    .nup-src), which are not the pack while a step runs"""
+    out = Path(out)
+    for f in sorted(out.rglob('*')):
+        if not f.is_file(): continue
+        rel = f.relative_to(out)
+        if any(p == '.nup-src' or p.startswith('.rewrite-') for p in rel.parts[:-1]): continue
+        if rel.name == CHECKSUMS or rel.name.endswith('.partial'): continue
+        yield f
+
+
+def write_checksums(out):
+    """checksums.tsv (relpath, sha256, size — one line per pack_files entry), by rename like pack.tsv: the pack step's last word on what Prepare wrote"""
+    out = Path(out)
+    stage('checksumming the pack')
+    tmp = out / (CHECKSUMS + '.partial')
+    rows = []
+    for f in pack_files(out):
+        rel = f.relative_to(out).as_posix()
+        rows.append(f'{rel}\t{sha256_file(f)}\t{f.stat().st_size}\n')
+    write_lf(tmp, '# relpath\tsha256\tsize\n' + ''.join(rows))
+    os.replace(tmp, out / CHECKSUMS)
+
+
+def refresh_manifest(out):
+    """checksums.tsv up to date with what is really in the pack: the --code-only step updates a pack in place (swap_in's renames, the rewrite's logs), and the
+    manifest must go on saying what is there. Every listed file is stat'd; the ones whose size changed or that are newer than the manifest are hashed again, the
+    files that are new are listed, the entries of the ones gone are dropped. A file older than the manifest at its listed size is taken as it is (the pack step
+    wrote it, nothing has touched it since). No manifest (a pack from before checksums): nothing to do — the pack step writes it at the end"""
+    out = Path(out)
+    man = out / CHECKSUMS
+    if not man.is_file(): return
+    man_at = man.stat().st_mtime_ns
+    head, rows, order = [], {}, []
+    for l in man.read_text(encoding='utf-8').splitlines():
+        if l.startswith('#'): head.append(l)
+        elif l.strip():
+            rel = l.split('\t')[0]
+            rows[rel] = l; order.append(rel)
+    listed = set()
+    new_order = []
+    for rel in order:
+        if rel.startswith('/') or '..' in Path(rel).parts: new_order.append(rel); continue   # a line that leaves the pack: kept as it is, the launcher's check refuses the manifest (PackIntegrity)
+        f = out / rel
+        if not f.is_file(): continue   # gone: its entry goes (a rewrite dropped it, or something did)
+        listed.add(rel)
+        st = f.stat()
+        parts = rows[rel].split('\t')
+        if len(parts) == 3 and parts[2] == str(st.st_size) and st.st_mtime_ns <= man_at: new_order.append(rel); continue   # as it was listed
+        rows[rel] = f'{rel}\t{sha256_file(f)}\t{st.st_size}'
+        new_order.append(rel)
+    for f in pack_files(out):   # the files that are new since the manifest
+        rel = f.relative_to(out).as_posix()
+        if rel in listed: continue
+        rows[rel] = f'{rel}\t{sha256_file(f)}\t{f.stat().st_size}'
+        new_order.append(rel)
+    tmp = out / (CHECKSUMS + '.partial')
+    write_lf(tmp, ''.join(l + '\n' for l in head + [rows[r] for r in new_order]))
+    os.replace(tmp, man)
+# PEANUTS end
+
+
 def main():
     ap = argparse.ArgumentParser(description='Pack a dumped game for the Android launcher: its code modules rewritten with --target android, no RomFS')
     ap.add_argument('game', type=Path, help='the game folder (base/exefs, base/romfs or an update\'s romfs, updates/<version>/, dlc/), or a .nup file')
@@ -1453,7 +1541,9 @@ def main():
                 rewrite_variants(sys.executable, srcs, out, g, a.in_process, set(mod_exefs) | set(patched), xmod_files)   # game.tsv variant rows (a native 4:3 mod) into <pack>/<variant>/; PEANUTS: none of a mod's modules
             finally: shutil.rmtree(out / '.nup-src', ignore_errors=True)   # the module copies a NUP game's rewrite read (rewriter_src)
             place_nros(work / 'android-nro' if nros.keys() - modnros.keys() else None, out, modnro_rows)   # PEANUTS: modnro_rows
-        if a.code_only: print(f'done: the modules in {out} (--code-only: pack.tsv and the shaders unchanged)'); return
+        if a.code_only:
+            refresh_manifest(out)   # PEANUTS (N30): the rewrite updated the pack in place; checksums.tsv follows the files that changed
+            print(f'done: the modules in {out} (--code-only: pack.tsv and the shaders unchanged)'); return
         if a.keep_code:
             coll = collected_nros(folder.parent / f'{app:016X}-work')   # the collected NROs the keys were made from, when this machine collected them
             upgrade_keys(srcs | {n: coll / f'{n}.nro' for n in pack_nros(out) if coll and (coll / f'{n}.nro').is_file()} | mod_nros(a.mod_nro)[0], out, g, xmod_files)   # PEANUTS: | the mods' NROs   # PEANUTS: xmod_files. Before the copy below replaces the game.tsv an earlier key was made with (a rewrite run did it in rewrite)
@@ -1478,6 +1568,7 @@ def main():
         tmp = out / 'pack.tsv.partial'
         write_lf(tmp, ''.join(f'{k}\t{v}\n' for k, v in rows)); os.replace(tmp, out / 'pack.tsv')
         size = sum(f.stat().st_size for f in out.rglob('*') if f.is_file())
+        write_checksums(out)   # PEANUTS (N30): the pack's last word — checksums.tsv, what Prepare wrote, file by file
     except (Error, pack_dump.Error) as e: sys.exit(f'[RED] {e}')
     print(f'done: {out} ({size / 2**20:.1f} MiB); RomFS {rel(romfs)} and {len(dlc)} DLC stay in the game folder')
 
