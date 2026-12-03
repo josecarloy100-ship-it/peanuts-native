@@ -1186,6 +1186,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             Native.note("nxnative " + BuildConfig.VERSION_NAME + " (" + BuildConfig.NX_COMMIT + "), host " + (BuildConfig.NX_GENERIC_HOST ? "libnxhost.so" : "libnxhost_" + id + ".so") + "; " + name + " " + id + " version " + pack.version);
             Native.note("device " + Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + "), " + Build.SUPPORTED_ABIS[0]
                     + "; game " + game + "; pack " + packDir);
+            Native.note(DeviceShell.shellLine(DeviceShell.phoneProps()));   // PEANUTS (I71): the phone's shell layer and its quirks, the compatibility matrix's key (docs/compatibility.tsv)
             if (envProblem != null) Native.note("[RED] env.txt: " + envProblem);
             if (aocLine != null) Native.note(aocLine);
             for (String n : aocProblems) Native.note(n);
