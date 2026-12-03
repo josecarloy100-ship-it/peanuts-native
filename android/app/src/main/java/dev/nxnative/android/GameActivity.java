@@ -1203,6 +1203,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             Native.note("device " + Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + "), " + Build.SUPPORTED_ABIS[0]
                     + "; game " + game + "; pack " + packDir);
             Native.note(DeviceShell.shellLine(DeviceShell.phoneProps()));   // PEANUTS (I71): the phone's shell layer and its quirks, the compatibility matrix's key (docs/compatibility.tsv)
+            String mem = MemPressure.check(this);   // PEANUTS (I56): the phone's RAM before the game — the log's one line when it is under an eighth free or Android says low memory
+            if (mem != null) Native.note(mem);
             if (envProblem != null) Native.note("[RED] env.txt: " + envProblem);
             if (aocLine != null) Native.note(aocLine);
             for (String n : aocProblems) Native.note(n);
