@@ -94,6 +94,13 @@ NXHOST_API int nxhost_paused(void);
 NXHOST_API void nxhost_audio_interrupt(bool on);
 // The audio device changed (AudioDeviceCallback: headphones in or out); the streams are opened again on the new route. The host also notices a disconnected stream by itself
 NXHOST_API void nxhost_audio_route_changed(void);
+// ---- Memory pressure ----
+// level: ComponentCallbacks2's TRIM_MEMORY_* (5 the game runs and the system is only warm, 10 running low, 15 the low-memory killer is close, 20/40/80 the process is in
+// the background and further from being kept), from the launcher's onTrimMemory / onLowMemory. The file-backed pools' pages (DM_MEM_FILEBACK) go back to the kernel: their
+// bytes are the file's already and the next read faults them back from flash, so this is RAM now and a fault later. DM_MEM_TRIM sets the level that acts (15 by default,
+// 0 never; under it nothing is dropped, a mid-game drop being a stall the game would rather not have). Returns the MiB given back (0: nothing to give back, or this host
+// has no file-backed pools)
+NXHOST_API int nxhost_mem_trim(int level);
 // ---- Frame rate cap (the in-game panel) ----
 // fps: 0 = the game's own frame rate, else 15, 20, 30, 40, 45 or 60, applied while the game runs (hle_fpslock.c dm_fps_target_set); DM_FPS_TARGET sets it at start.
 // The status fills buf with "<cap> <rates> <the game's frame rate now>": the cap in effect, the caps this game's limiters hold (a bit each for 15, 20, 30, 40, 45, 60;

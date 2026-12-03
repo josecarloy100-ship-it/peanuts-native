@@ -165,6 +165,7 @@ DM_MEM_FILEBACK	advanced	Memory	RAM saver		toggle			game		Game settings > RAM sa
 DM_MEM_FILEBACK_KINDS	developer	Memory			text			both						
 DM_MEM_FILEBACK_MB	developer	Memory			text			both						
 DM_MEM_FILEBACK_RAM_GB	developer	Memory			text			both						
+DM_MEM_TRIM	developer	Memory			text			both						
 DM_METAL_CAPTURE	internal	Diagnostics			text			both						Mac or iOS only
 DM_METAL_HUD	internal	Game			text			both						Mac or iOS only
 DM_MII_DB	developer	Diagnostics			text			both						
@@ -233,6 +234,7 @@ DM_NVN_GEO_MESH	developer	Graphics			text			both
 DM_NVN_GPUPROF	internal	Diagnostics			text			both						Mac or iOS only
 DM_NVN_GPU_TS	advanced	Performance	GPU timing		toggle			game		Game settings > GPU timing				
 DM_NVN_HILITE	developer	Diagnostics			text			both						
+DM_NVN_HOSTSEG_CAP_MB	developer	Graphics			text			both						
 DM_NVN_INDLOG	developer	Diagnostics			text			both						
 DM_NVN_IXCLOG	developer	Diagnostics			text			both						
 DM_NVN_KEYDUMP	developer	Diagnostics			text			both						

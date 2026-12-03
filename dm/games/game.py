@@ -224,6 +224,8 @@ def header(g):
     lap = g.get('low_ram_app_pool_mb', '0')   # the total GetInfo reports, MiB, below the profile's app_pool, which stays the pool (hle_svc.c reported_total; DM_APP_POOL_MB overrides)
     if not lap.isdigit() or int(lap) and not 1024 <= int(lap) < g.int('app_pool') >> 20:
         sys.exit(f"{g.id}: low_ram_app_pool_mb must be 0 (not set) or 1024 MiB to below the profile's app_pool ({g.int('app_pool') >> 20} MiB): {lap}")
+    cmc = g.get('cmd_mem_cap_mb', '0')   # PEANUTS: the per-game ceiling on the command memory the host lends (its segments and the display-list rooms share one counter, hle_nvn.c g_hostseg_cap): 0 = the host's 1024 MiB; DM_NVN_HOSTSEG_CAP_MB overrides
+    if not cmc.isdigit() or int(cmc) and not 64 <= int(cmc) <= 65536: sys.exit(f'{g.id}: cmd_mem_cap_mb must be 0 (not set) or 64 to 65536 MiB: {cmc}')
     pjm = g.get('place_join_mb', '0')   # PEANUTS: Android, any device: the largest run of a pool's placed parts joined into one, MiB (vka_mem.c join_cap; elsewhere 256, DM_VK_PLACE_JOIN_MB overrides). 0 = not set
     if not pjm.isdigit() or int(pjm) and not 64 <= int(pjm) <= 2048: sys.exit(f'{g.id}: place_join_mb must be 0 (not set) or 64 to 2048 MiB: {pjm}')   # PEANUTS
     pdq = g.get('push_desc_qcom_old', 'on')   # PEANUTS: Android, Qualcomm's driver before 512.800: draw / compute layouts with push descriptors (vka_pso.c layout_slow; DM_VK_PUSH_DESC overrides): on / off
@@ -508,6 +510,7 @@ def header(g):
          f'#define DM_GAME_MOVIE_NV12_COLORSPACE {int(mncs)}',   # PEANUTS
          f'#define DM_GAME_SPARSE_PLAIN_ALL {int(spa == "on")}',   # PEANUTS
          f'#define DM_GAME_LOW_RAM_PLACE_PART_MB {int(lpp)}', f'#define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB {int(lic)}', f'#define DM_GAME_LOW_RAM_APP_POOL_MB {int(lap)}',
+         f'#define DM_GAME_CMD_MEM_CAP_MB {int(cmc)}',   # PEANUTS: cmd_mem_cap_mb (0 = the host's 1024 MiB)
          f'#define DM_GAME_PLACE_JOIN_MB {int(pjm)}',   # PEANUTS: place_join_mb (0 = the host's 256)
          f'#define DM_GAME_PUSH_DESC_QCOM_OLD_OFF {int(pdq == "off")}',   # PEANUTS: push_desc_qcom_old (0 = push descriptors on, as on every other driver)
          f'#define DM_GAME_SB_GW {int(sbg == "on")}',   # PEANUTS: sb_gw (0 = only storage texel buffer stores count, as before)

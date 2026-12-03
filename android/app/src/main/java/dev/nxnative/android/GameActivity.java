@@ -1397,11 +1397,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         if (masterTelemetry != null) masterTelemetry.memoryPressure(level);
+        Native.memTrim(level);   // PEANUTS: C14 — the file-backed pools' pages back to the kernel when the system says it is running low (DM_MEM_TRIM's level acts)
     }
 
     @Override public void onLowMemory() {
         super.onLowMemory();
         if (masterTelemetry != null) masterTelemetry.memoryPressure(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+        Native.memTrim(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);   // PEANUTS: C14 — the low-memory killer is close: every file-backed page that can go, goes
     }
 
     /** Play on another game while this one runs reaches this activity (singleTask, the same :game process): this game stays, and the user is told to stop it first */

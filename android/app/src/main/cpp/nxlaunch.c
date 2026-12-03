@@ -56,6 +56,7 @@ void nxhost_motion_sens(float factor);
 #pragma weak nxhost_paused
 #pragma weak nxhost_audio_interrupt
 #pragma weak nxhost_audio_route_changed
+#pragma weak nxhost_mem_trim   // PEANUTS (C14): Android's memory pressure -> the file-backed pools' pages back to the kernel
 #pragma weak nxhost_fps
 #pragma weak nxhost_overlay_set
 #pragma weak nxhost_overlay_state
@@ -438,6 +439,8 @@ JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_lifecycle(JNIEnv *env, j
 JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_paused(JNIEnv *env, jclass cls) { (void)env; (void)cls; return nxhost_paused ? nxhost_paused() : -1; }
 JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_audioInterrupt(JNIEnv *env, jclass cls, jboolean on) { (void)env; (void)cls; if (nxhost_audio_interrupt) nxhost_audio_interrupt(on); }
 JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_audioRouteChanged(JNIEnv *env, jclass cls) { (void)env; (void)cls; if (nxhost_audio_route_changed) nxhost_audio_route_changed(); }
+// PEANUTS (C14): the memory pressure the system reports (onTrimMemory / onLowMemory); the MiB the file-backed pools gave back (0: nothing to give back, or this host has none)
+JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_memTrim(JNIEnv *env, jclass cls, jint level) { (void)env; (void)cls; return nxhost_mem_trim ? nxhost_mem_trim(level) : 0; }
 
 // The overlay's frame rate (nxhost_fps): fills out (base fps, output fps, frame time ms, frame generation state, images per game frame, GPU ms a frame or -1); false = stale or not in this host
 JNIEXPORT jboolean JNICALL Java_dev_nxnative_android_Native_fps(JNIEnv *env, jclass cls, jfloatArray out) {

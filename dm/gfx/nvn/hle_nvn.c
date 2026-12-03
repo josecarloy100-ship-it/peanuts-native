@@ -1400,7 +1400,22 @@ static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
 // PEANUTS end
 #define HOSTSEG_SZ (256u << 10)
 #define HOSTSEG_SMALL (4u << 10)
-#define HOSTSEG_CAP (1u << 30)
+// PEANUTS: cmd_mem_cap_mb (games/game.py's DM_GAME_CMD_MEM_CAP_MB; games/README.md) and DM_NVN_HOSTSEG_CAP_MB — the ceiling in MiB on the
+// command memory the host lends the game, which its segments and the #807 rooms above share one counter for: the per-game define sets the game's
+// ceiling (0/unset: none), DM_NVN_HOSTSEG_CAP_MB (64 to 65536) overrides it for a run, and with neither the host's 1024 MiB stands. Read once.
+static uint64_t g_hostseg_cap;
+static uint64_t hostseg_cap(void) {
+    if (g_hostseg_cap) return g_hostseg_cap;
+    uint64_t mb = 1024;   // the host's ceiling
+#ifdef DM_GAME_CMD_MEM_CAP_MB
+    if (DM_GAME_CMD_MEM_CAP_MB) mb = (uint64_t)DM_GAME_CMD_MEM_CAP_MB;
+#endif
+    const char *e = getenv("DM_NVN_HOSTSEG_CAP_MB");   // the run's override wins
+    if (e && *e) { long long v = atoll(e); if (v >= 64 && v <= 65536) mb = (uint64_t)v; }
+    g_hostseg_cap = mb;
+    return mb;
+}
+#define HOSTSEG_CAP (hostseg_cap() << 20)
 uint64_t dm_nvn_frame_count(void);
 typedef struct { uint8_t *mem; size_t n; uint64_t frame; int busy; uintptr_t org_lo, org_hi; } hostseg_t;   // org: the guest range of the recording it hangs off (0 = unknown, never reclaimed; PEANUTS: except UE 4.20's age reuse in hostseg_take)
 static hostseg_t *g_hostseg; static int g_nhostseg, g_caphostseg; static uint64_t g_hostseg_bytes;
@@ -1433,7 +1448,7 @@ static uint8_t *hostseg_take(const cmd_t *o, size_t n) {
     }
     unsigned t = ++total; int ns = g_nhostseg; uint64_t bytes = g_hostseg_bytes;
     pthread_mutex_unlock(&g_hostseg_mu);
-    if (!m) die("NVN command memory: the game's pool is empty and host-lent segments reached %u MB without being reclaimed by the game's blocks", HOSTSEG_CAP >> 20);
+    if (!m) die("NVN command memory: the game's pool is empty and host-lent segments reached %u MB without being reclaimed by the game's blocks", (unsigned)hostseg_cap());
     if (t == 1 || t % 1024 == 0) LOG("[nvn] the game's command memory ran short, the host lends a segment of %zu KB (%u times so far, frame %llu, segment pool %d segments, %llu KB)", n >> 10, t, (unsigned long long)f, ns, (unsigned long long)(bytes >> 10));
     return m;
 }
@@ -1460,7 +1475,7 @@ static uint8_t *cmdarena_room(void) {   // NULL at the cap
 static void cmdarena_grant(cmd_t *o) {
     pthread_mutex_lock(&g_hostseg_mu); g_cmdarena_grants++; if (!o->cur) g_cmdarena_fresh++; pthread_mutex_unlock(&g_hostseg_mu);   // counts for the log line
     uint8_t *p = cmdarena_room();
-    if (!p) die("NVN command memory: the game's pool is empty and host-lent segments reached %u MB without being reclaimed by the game's blocks", HOSTSEG_CAP >> 20);
+    if (!p) die("NVN command memory: the game's pool is empty and host-lent segments reached %u MB without being reclaimed by the game's blocks", (unsigned)hostseg_cap());
     cmd_new_segment(o, p, HOSTSEG_SMALL);
 }
 // EndRecording: a recording that ended in the room handed out last gives the room's tail back, and its command buffer's segment ends at the END

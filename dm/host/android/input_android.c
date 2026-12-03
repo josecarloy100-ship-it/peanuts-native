@@ -645,6 +645,12 @@ int nxhost_paused(void) {
     return p;
 }
 
+// ---- Memory pressure (C14) ----
+// The system says it is running out (onTrimMemory / onLowMemory): the file-backed pools' pages back to the kernel. Weak, as every entry point here is: a host without
+// DM_MEM_FILEBACK has no dm_gfx_mem_trim and gives nothing back
+__attribute__((weak)) int dm_gfx_mem_trim(int level);   // vka_mem.c
+int nxhost_mem_trim(int level) { return dm_gfx_mem_trim ? dm_gfx_mem_trim(level) : 0; }
+
 // Which decoders the phone has, for a bring-up log (input_android.h): created and deleted at once
 void nxhost_codecs_log(void) {
     static const char *types[] = {"video/avc", "video/hevc", "video/x-vnd.on2.vp8", "video/x-vnd.on2.vp9", "video/av01", "audio/mp4a-latm"};

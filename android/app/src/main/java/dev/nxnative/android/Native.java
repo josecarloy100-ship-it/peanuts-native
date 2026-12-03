@@ -91,6 +91,10 @@ final class Native {
 
     static native void audioRouteChanged();
 
+    /** PEANUTS: The memory pressure the system reports (onTrimMemory's level, ComponentCallbacks2's TRIM_MEMORY_*): the file-backed pools' pages go back
+     *  to the kernel (nxhost_mem_trim, DM_MEM_TRIM's level acts, 15 by default). The MiB given back; 0: nothing to give back, or this host has none (C14) */
+    static native int memTrim(int level);
+
     /** The overlay's frame rate (nxhost_fps): out[0] game frames a second, out[1] images presented a second, out[2] the game's frame time in ms, out[3] frame generation
      *  (0 off, 1 generating, 2 on and not generating, -1 unavailable), out[4] images per game frame, out[5] GPU ms a game frame (-1: none). False when stale (no present for 2.5 s) or not in this host. */
     static native boolean fps(float[] out);

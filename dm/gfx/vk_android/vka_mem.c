@@ -2083,4 +2083,29 @@ static void fb_gone(uintptr_t lo, uintptr_t hi, int back) {
     else if (ng <= 8 || !(ng & 63) || lostn) VLOG("file-backed pools: %#lx-%#lx %s: %d piece%s, %.1f MiB read back (%.1f ms)%s; %s", (unsigned long)lo, (unsigned long)hi, back ? "finalized, back to anonymous memory" : "released (dropped)",
                                                   k, k == 1 ? "" : "s", rb / 1048576.0, (mono_ns() - t0) / 1e6, lostn ? " (a failed mremap took a range down: mapped again from the copy)" : "", st);
 }
+
+// PEANUTS (C14): the system says it is running out of memory (Android's onTrimMemory / onLowMemory, through nxhost_mem_trim in input_android.c and
+// the JNI's memTrim): the file-backed pools' pages go back to the kernel now instead of waiting for its own pressure — they are clean file pages, so
+// MADV_DONTNEED drops them and the next read faults them back from the file in TMPDIR (the bytes are the file's already; nothing is lost, and the
+// pieces stay in the table). DM_MEM_TRIM sets the level that acts (15, TRIM_MEMORY_CRITICAL, by default; 0 never; under it nothing is dropped, a
+// mid-game drop being a stall the game would rather not have). Returns the MiB given back (0: nothing to give back, or the level does not act).
+int dm_gfx_mem_trim(int level) {
+    static int act = -1;
+    if (act < 0) { const char *e = getenv("DM_MEM_TRIM"); act = e && *e ? atoi(e) : 15; }
+    if (act <= 0 || level < act) return 0;   // 0 never; under the level nothing is dropped
+    int n = atomic_load(&g_fb_n);
+    if (n <= 0) return 0;   // nothing is mapped from the file
+    uint64_t bytes = 0;
+    int fails = 0;
+    pthread_mutex_lock(&g_fbmu);
+    for (int i = 0; i < g_fb.n; i++) {
+        vkfb_piece p = g_fb.p[i];   // the table's pieces are read under the lock; a range finalized or placed meanwhile is not in it
+        if (madvise((void *)p.lo, p.hi - p.lo, MADV_DONTNEED)) fails++;
+        else bytes += p.hi - p.lo;
+    }
+    pthread_mutex_unlock(&g_fbmu);
+    if (fails) VLOG("file-backed pools: trim level %d: %d of %d pieces refused MADV_DONTNEED; %.1f MiB given back", level, fails, n, bytes / 1048576.0);
+    else VLOG("file-backed pools: trim level %d: %.1f MiB of %d piece%s given back to the kernel", level, bytes / 1048576.0, n, n == 1 ? "" : "s");
+    return (int)(bytes >> 20);
+}
 #endif
