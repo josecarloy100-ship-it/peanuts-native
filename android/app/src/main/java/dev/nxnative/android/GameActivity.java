@@ -1091,6 +1091,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             } catch (java.io.FileNotFoundException e) {   // an APK built without fontTools: the host's [YELLOW] line says so
             } catch (IOException e) { unknownNotes.add("[nxlaunch] the button-icon font is not placed (" + e.getMessage() + "): button icons in game text draw as '?'"); }
             String gpuNote = settingsEnv(id, pack, env);   // PEANUTS: pass the pack build for FPSLocker selection
+            // PEANUTS: driver matrix (I36): the driver this start runs with is recorded (files/driver-matrix/<id>); ExitWatch notes how the run went
+            GpuDriver.Info md = safeRung >= 2 ? null : GpuDriver.selected(this, id);
+            DriverMatrix.launch(getFilesDir(), id, md == null ? DriverMatrix.SYSTEM : md.label());
             cheatsMerged = false;   // PEANUTS: decided anew at each start (this screen's object may start a game again)
             File modHome = dev.peanuts.build.NspDirect.gameHome(game);   // PEANUTS: mods beside direct/, .nup, or inside folder dump
             cheatMods = dev.peanuts.mods.ModRuntime.cheatsDirs(modHome, id, packDir);   // PEANUTS: for cheatsEnv (ModCheats)

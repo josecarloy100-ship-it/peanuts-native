@@ -199,6 +199,8 @@ public final class DriverActivity extends Activity {
         boolean useSystem = !useDefault && pickedDriver(drivers, chosen) == null;
         list.addView(choice("System", gpu != null ? "The phone's own driver for its " + gpu + "." : "The phone's own driver.", useSystem, null, false));
         for (DriverPort.Driver d : drivers) list.addView(choice(d.name, withProblem(about(d), problem(d)), d.dir.getName().equals(chosen), d, false));
+        String bestHere = gameTitleId == null ? "" : DriverPort.gameBest(this, gameTitleId);   // PEANUTS: driver matrix (I36): how the drivers ran for this game, a note only — the pick above still decides
+        if (!bestHere.isEmpty()) PUi.add(content, PUi.small(this, bestHere), 8);
 
         PUi.add(content, PUi.section(this, "Add a driver"), PUi.SECTION_GAP);
         String family = DriverMatch.family(gpu);

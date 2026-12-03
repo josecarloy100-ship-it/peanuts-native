@@ -90,7 +90,7 @@ final class ExitWatch {
     }
 
     /** The player stopped the game (Stop, Back at a start that cannot go on): no notice */
-    static void stopped() { if (owned && recordFile != null) append(recordFile, "state=stopped\n"); }
+    static void stopped() { if (owned && recordFile != null) { append(recordFile, "state=stopped\n"); DriverMatrix.note(recordFile.getParentFile(), runId, true); } }   // PEANUTS: driver matrix (I36): a stop counts a run for the driver the start used
 
     /** An end the game's screen told the player about itself (a screen restored into a new process): the launcher does not tell it again */
     static void shown(Context c) { append(record(c), "shown=1\n"); }
@@ -301,8 +301,10 @@ final class ExitWatch {
                 File sdir = a.getFilesDir();
                 String sid = rec.get("title");
                 File sCount = sid == null ? null : SafeMode.counter(sdir, sid);
-                Integer died = sCount == null ? null : SafeMode.die(sCount, log != null && num(rec.get("start")) > 0 && log.lastModified() - num(rec.get("start")) >= 60_000);
+                boolean played = log != null && num(rec.get("start")) > 0 && log.lastModified() - num(rec.get("start")) >= 60_000;   // Safe mode's rule (I70), and the driver matrix's (I36)
+                Integer died = sCount == null ? null : SafeMode.die(sCount, played);
                 if (died != null) text = text + "\n\n" + SafeMode.what(died, SafeMode.readFixed(sdir, sid));
+                if (sid != null) DriverMatrix.note(sdir, sid, played);   // PEANUTS: driver matrix (I36): the end counts a run, or an early death, for the driver the start used
                 // PEANUTS end
                 AlertDialog.Builder b = new PadFocus.Builder(a).setTitle(ExitNotice.TITLE).setMessage(text)
                         .setPositiveButton("OK", null);
