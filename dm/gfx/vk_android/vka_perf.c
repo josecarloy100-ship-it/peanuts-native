@@ -116,6 +116,20 @@ int64_t vka_cap_period_clamp(int64_t ns);   // PEANUTS: the active frame cap's p
 static int span_pct(void) { int vka_floor_adpf(void); int p = VKA_ENV("DM_VK_ADPF_SPAN", -1); if (p < 0) p = vka_floor_adpf() ? 100 : 0; return p <= 0 ? 0 : p > 100 ? 100 : p; }
 static int64_t span_target(double period_s, int pct) { (void)period_s; int64_t vka_floor_period_ns(void); return vka_floor_period_ns() * pct / 100; }
 uint64_t vka_floor_span_of(uint64_t f); uint64_t vka_frame_start_ns(uint64_t f); uint64_t now_ns(void);
+// PEANUTS (I59): the CPU's lowest policy as a percent of its cap (100: every policy at its cap; -1: not readable) —
+// a frame that took long while the CPU sat below its cap was held by the clocks, not the GPU (the pace line's MHz
+// read at a frame, Forgejo #224, #248, #264's marks)
+static int pace_cpu_pct(void) {
+    int low = 100, any = 0;
+    for (int k = 0; k < 16; k++) {
+        char p[96]; unsigned long cur = 0, max = 0; FILE *f;
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_cur_freq", k); if (!(f = fopen(p, "r"))) continue; if (fscanf(f, "%lu", &cur) != 1) cur = 0; fclose(f);
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq", k); if ((f = fopen(p, "r"))) { if (fscanf(f, "%lu", &max) != 1) max = 0; fclose(f); }
+        if (!cur || !max) continue; any = 1;
+        int pct = (int)(cur * 100 / max); if (pct < low) low = pct;
+    }
+    return any ? low : -1;
+}
 static void pace_tick(double period_s);
 void vka_perf_frame(double period_s) {
     // PEANUTS (N3): the scene state's present-gap detection — a present whose wall gap to the last is far beyond the
@@ -130,6 +144,16 @@ void vka_perf_frame(double period_s) {
             if (!atomic_load_explicit(&g_scene_until, memory_order_relaxed))
                 VLOG("scene switch: the present gap was %.0f ms (the scene state ends 1.5 s after the last one)", (now - gap_last) / 1e6);
             atomic_store_explicit(&g_scene_until, now + 1500000000ll, memory_order_relaxed);
+        }
+        // PEANUTS (I59): a frame that took long (over twice the period and over 33 ms) with the CPU below its cap
+        // is marked in the log: the frame was held by the clocks, not the GPU (at most one mark a second; a scene
+        // switch above is not a slow frame and takes the mark's place)
+        else if (gap_last && period_ns > 0 && now - gap_last > period_ns * 2 && now - gap_last > 33000000ll) {
+            static int64_t mark_at;
+            if (now - mark_at > 1000000000ll) {
+                int pct = pace_cpu_pct();
+                if (pct >= 0 && pct < 90) { mark_at = now; VLOG("[pace] frame held by the clocks: %.0f ms (%.0f fps); the CPU's lowest policy at %d%% of its cap", (now - gap_last) / 1e6, 1e9 / (double)period_ns, pct); }
+            }
         }
         gap_last = now;
     }
