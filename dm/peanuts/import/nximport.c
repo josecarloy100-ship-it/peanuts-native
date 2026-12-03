@@ -733,7 +733,7 @@ fail:
         free(j->dirs); free(j->files); free(j->pool); free(j->idx); free(j->shamap); free(j->basefiles); free(j);
     }
     if (src) { for (int i = 0; i < n_inputs; i++) { free(src[i].ts); nx_container_close(&src[i].c); } free(src); }
-    if (force_report) { if (rc == 0) fprintf(force_report, "\nRESULT: NUP written. Review skipped-input entries above; runtime compatibility is not guaranteed.\n"); else fprintf(force_report, "\nRESULT: build failed; no usable NUP was produced.\n"); fclose(force_report); }
+    if (force_report) { if (rc == 0) fprintf(force_report, "\nRESULT: NUP written. Review skipped-input and skipped-component entries above; runtime compatibility is not guaranteed.\n"); else fprintf(force_report, "\nRESULT: build failed; no usable NUP was produced.\n"); fclose(force_report); }
     nx_ncz_thread_done();
     atomic_store(&nx_stop, 0);   // a Stop ends this import only
     return rc;
