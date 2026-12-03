@@ -1036,7 +1036,7 @@ public final class BuildService extends Service {
             final long[] last = {0};
             final String[] lastStep = {""};
             if (cancelled) throw new BuildListener.Failure("Build cancelled." + kept, BuildListener.CANCELLED);
-            int rc = Importer.writeNup(tmp, inputs, r.titleId, r.take, (step, done, total) -> {
+            int rc = Importer.writeNupForce(tmp, inputs, r.titleId, r.take, (step, done, total) -> {
                 iw.heard();
                 long now = System.currentTimeMillis();
                 boolean newStep = !step.equals(lastStep[0]) && (step.startsWith("unpack/") || step.startsWith("check/"));
@@ -1072,6 +1072,12 @@ public final class BuildService extends Service {
             // new file takes the old one's place, so no moment has the new file with a pack that counts as up to date (PackNote, Prepare.run0)
             if (out.isFile()) markPacksStale(r, out);
             if (!place(tmp, out)) { tmp.delete(); throw new IOException("The app could not save the imported game." + (again ? kept : "") + " " + Prepare.RETRY_SHARE + "\n" + out); }
+            File forceReportTmp = new File(tmp.getPath() + ".force-report.txt");
+            if (forceReportTmp.isFile()) {
+                File forceReport = new File(out.getPath() + ".force-report.txt");
+                if (!place(forceReportTmp, forceReport)) log("force build: could not move diagnostic report to " + forceReport);
+                else log("force build: diagnostic report saved at " + forceReport);
+            }
         } catch (ReflectiveOperationException e) {
             throw new IOException("The import could not start because of a problem in the app. " + Prepare.RETRY_SHARE + "\n" + e.getMessage());
         }
