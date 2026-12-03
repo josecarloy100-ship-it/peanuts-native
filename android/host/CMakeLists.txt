@@ -85,6 +85,11 @@ list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_gpufloor.c)   # PEANUTS: the GPU c
 list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_amiibo.c)   # PEANUTS: amiibo placed from the app, for a game the player turned it on for (PN_AMIIBO below: dm/host/loader.c asks it first)
 list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_shaderwatch.c)   # PEANUTS: Smoother next start: the prewarm list's counts for the Peanuts tab (Bridge.shaderWatch)
 list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_local.c)   # PEANUTS: Peanuts Local, the room up to the app and the host's kick (Bridge.localRoom / localKick; peanuts_local.h)
+list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_opt.c)   # PEANUTS: the switches of the experimental optimizations, read from PN_OPTS (peanuts_opt.h)
+list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_mem.c)   # PEANUTS: the memory-pressure level for caches that can shrink (peanuts_mem.h)
+list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_bottleneck.c)   # PEANUTS: the classifier of what limits the frame rate (peanuts_bottleneck.h)
+list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_pcsamp.c)   # PEANUTS: where the CPU time goes, by sampling (DM_PC_SAMPLE; peanuts_pcsamp.h)
+list(APPEND HOST_C ${ROOT}/dm/peanuts/peanuts_threads.c)   # PEANUTS: rules by thread name for the CPUs, nice value and I/O priority (DM_THREADS; peanuts_threads.h)
 # PEANUTS begin: the RomFS read straight from the player's dumps (DM_ROMFS=nsp:..., dm/peanuts/peanuts_nsp.h, DM_NSP_DIRECT below): the image over the dumps and
 # the three files of the importer that read them (keys, containers, NCA sections, AES, LZ4; dm/peanuts/import). Their AES and SHA paths for arm64 are picked at
 # run time and carry their own target attributes, so no file needs a flag for them; -O2 as the importer's own build (the cipher and the decoder are the cost of a read)
@@ -127,6 +132,53 @@ target_compile_options(dav1d PRIVATE -O2 -w -fvisibility=hidden)
 target_compile_definitions(dav1d PRIVATE _GNU_SOURCE)
 
 # One host: target <tgt> with the profile of <game> compiled in. The game profile header, as dm/host/Makefile makes it (game.py header), goes into gen/<game>
+# PEANUTS: the optimization level of the host's own C (the services, threads, memory manager, audio renderer; the Vulkan replay is -O2 below either way). The Mac host's
+# -O1 is the default and the level the unit tests run at; -DNX_HOST_OPT=2 or 3 (Gradle -PnxHostOpt) is an A/B build for a phone, not measured yet
+set(NX_HOST_OPT "1" CACHE STRING "optimization level of the host's C: 1 (default), 2, 3 or fast")
+if(NOT NX_HOST_OPT MATCHES "^([123]|fast)$")
+  message(FATAL_ERROR "NX_HOST_OPT must be 1, 2, 3 or fast, not ${NX_HOST_OPT}")
+endif()
+# fast = -Ofast (-O3 and the fast-math family) but with -fno-finite-math-only: the host tests NaN and infinity on purpose (the pace helpers, the telemetry), and
+# -ffinite-math-only would let the compiler delete those tests
+if(NX_HOST_OPT STREQUAL "fast")
+  set(NX_HOST_OPT_FLAGS -Ofast -fno-finite-math-only)
+else()
+  set(NX_HOST_OPT_FLAGS -O${NX_HOST_OPT})
+endif()
+# The Vulkan replay's draw path was -O2 beside the host's -O1: at an optimized level it takes that level too
+if(NX_HOST_OPT STREQUAL "1")
+  set(NX_VKA_OPT_FLAGS -O2)
+else()
+  set(NX_VKA_OPT_FLAGS ${NX_HOST_OPT_FLAGS})
+endif()
+# ThinLTO across the host's files (inlining between the services, the memory manager and the replay), on by default at an optimized level: -DNX_HOST_LTO=OFF to leave it.
+# -moutline-atomics: the atomics (the host's locks and futex waits) call helpers that use the CPU's large-system extension (LSE) where it has it, and the old load/store
+# pairs where it does not; no baseline raise, so every phone still runs the library
+if(NX_HOST_OPT STREQUAL "1")
+  set(_nx_lto_default OFF)
+else()
+  set(_nx_lto_default ON)
+endif()
+set(NX_HOST_LTO ${_nx_lto_default} CACHE BOOL "ThinLTO of the host's C")
+set(NX_HOST_CPU_FLAGS "")
+set(NX_HOST_LINK_FLAGS "")
+if(NX_HOST_OPT STREQUAL "1")
+  # unchanged
+else()
+  list(APPEND NX_HOST_CPU_FLAGS -moutline-atomics)
+endif()
+# Profile-guided optimization: with a merged LLVM profile (an instrumented run on a phone, llvm-profdata merge) the host is compiled with it. Nothing to use yet: the option is
+# the one place a profile enters, -DNX_HOST_PGO_USE=<file.profdata> (Gradle -PnxHostPgo=<file>); unset or a missing file: no profile
+set(NX_HOST_PGO_USE "" CACHE FILEPATH "a merged LLVM profile (.profdata) the host is compiled with")
+if(NX_HOST_PGO_USE AND EXISTS "${NX_HOST_PGO_USE}")
+  list(APPEND NX_HOST_CPU_FLAGS -fprofile-use=${NX_HOST_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+elseif(NX_HOST_PGO_USE)
+  message(WARNING "NX_HOST_PGO_USE: ${NX_HOST_PGO_USE} does not exist: no profile used")
+endif()
+if(NX_HOST_LTO)
+  list(APPEND NX_HOST_CPU_FLAGS -flto=thin)
+  list(APPEND NX_HOST_LINK_FLAGS -flto=thin)
+endif()
 function(nxhost_add tgt game)
   set(GAME_H ${GEN}/${game}/game_profile.h)
   add_custom_command(OUTPUT ${GAME_H}
@@ -146,11 +198,11 @@ function(nxhost_add tgt game)
   target_compile_definitions(${tgt} PRIVATE _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT PN_AMIIBO NX_COOP_VENDOR=${NX_COOP_VENDOR} $<$<BOOL:${NX_LSFG}>:NX_LSFG>)   # PEANUTS: DM_NSP_DIRECT (the reader of dumps is linked: NSP_C above), PN_AMIIBO (loader.c's hook into peanuts_amiibo.c)
   # As the Mac host (-O1 -g -Wall -Wno-unused-function). Hidden visibility: the assembly reaches C symbols with adrp, which a shared library allows only for symbols it binds itself
   # -Wno-format: the host prints uint64_t with %ll* (unsigned long long on Darwin, unsigned long on Linux: the same 64 bits)
-  target_compile_options(${tgt} PRIVATE -O1 -g -Wall -Wno-unused-function -Wno-format -fvisibility=hidden)
+  target_compile_options(${tgt} PRIVATE ${NX_HOST_OPT_FLAGS} ${NX_HOST_CPU_FLAGS} -g -Wall -Wno-unused-function -Wno-format -fvisibility=hidden)   # PEANUTS: -O1 unless -DNX_HOST_OPT=2|3
   # The replay's draw path runs per draw (thousands a frame): -O2 there (the rest stays at the Mac host's -O1, a later option wins)
   file(GLOB VKA_C ${GFX}/vk_android/*.c)
-  set_source_files_properties(${VKA_C} PROPERTIES COMPILE_OPTIONS -O2)
-  target_link_options(${tgt} PRIVATE -Wl,-Bsymbolic -Wl,--no-undefined -Wl,--error-limit=0 -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/libnxhost.map)
+  set_source_files_properties(${VKA_C} PROPERTIES COMPILE_OPTIONS "${NX_VKA_OPT_FLAGS}")
+  target_link_options(${tgt} PRIVATE ${NX_HOST_LINK_FLAGS} -Wl,-Bsymbolic -Wl,--no-undefined -Wl,--error-limit=0 -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/libnxhost.map)
   set_target_properties(${tgt} PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/libnxhost.map)
   target_link_libraries(${tgt} PRIVATE vpx dav1d zstddec aaudio mediandk android log m dl z)   # libvulkan.so is opened at run time (vka_dev.c)
 endfunction()
@@ -176,10 +228,11 @@ function(nxhost_add_generic tgt)
   set_target_properties(${tgt} PROPERTIES LINKER_LANGUAGE CXX)
   target_include_directories(${tgt} PRIVATE ${GEN_INC} ${GEN} ${PROFILE_DIR} ${GFX}/nvn/include ${TP}/vulkan-headers/include ${TP}/libvpx ${TP}/libvpx/config ${TP}/dav1d/include ${TP}/stb_vorbis ${HOST} ${NX_COOP_VENDOR_DIR})   # (the co-op module, as the per-title hosts)
   target_compile_definitions(${tgt} PRIVATE _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT PN_AMIIBO NX_COOP_VENDOR=${NX_COOP_VENDOR} $<$<BOOL:${NX_LSFG}>:NX_LSFG>)   # PEANUTS: DM_NSP_DIRECT (the reader of dumps is linked: NSP_C above), PN_AMIIBO (loader.c's hook into peanuts_amiibo.c)
-  target_compile_options(${tgt} PRIVATE -O1 -g -Wall -Wno-unused-function -Wno-format -fvisibility=hidden)
+  target_compile_definitions(${tgt} PRIVATE _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT NX_COOP_VENDOR=${NX_COOP_VENDOR} $<$<BOOL:${NX_LSFG}>:NX_LSFG>)   # PEANUTS: DM_NSP_DIRECT (the reader of dumps is linked: NSP_C above)
+  target_compile_options(${tgt} PRIVATE ${NX_HOST_OPT_FLAGS} ${NX_HOST_CPU_FLAGS} -g -Wall -Wno-unused-function -Wno-format -fvisibility=hidden)   # PEANUTS: -O1 unless -DNX_HOST_OPT=2|3
   file(GLOB VKA_C ${GFX}/vk_android/*.c)
-  set_source_files_properties(${VKA_C} PROPERTIES COMPILE_OPTIONS -O2)
-  target_link_options(${tgt} PRIVATE -Wl,-Bsymbolic -Wl,--no-undefined -Wl,--error-limit=0 -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/libnxhost.map)
+  set_source_files_properties(${VKA_C} PROPERTIES COMPILE_OPTIONS "${NX_VKA_OPT_FLAGS}")
+  target_link_options(${tgt} PRIVATE ${NX_HOST_LINK_FLAGS} -Wl,-Bsymbolic -Wl,--no-undefined -Wl,--error-limit=0 -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/libnxhost.map)
   set_target_properties(${tgt} PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/libnxhost.map)
   target_link_libraries(${tgt} PRIVATE vpx dav1d zstddec aaudio mediandk android log m dl z)
 endfunction()
