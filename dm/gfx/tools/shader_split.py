@@ -4674,7 +4674,7 @@ class KeepJobs:
 def store_on():   # PEANUTS: whether the per-job store is this split's cache of scan results (keep_jobs). Then no ScanCache is made: its constructor reads every kept result into memory at once — ONE PIECE ODYSSEY Deluxe's resume died there (3.7 GB, J=1) before the sort began
     return os.environ.get('PN_REUSE') != '0' and bool(os.environ.get('PN_REUSE_DIR'))
 
-def keep_jobs():   # JobStore or None: the per-job store's folder (PN_REUSE_DIR/ondevice/split.scan/jobs/<digest>) on a device, None elsewhere (PN_REUSE_DIR unset or PN_REUSE=0). The digest: the tools, the profile and the scan's environment the results depend on (scan_digest's share of them a worker also sees), so a result made by other tools is never read back — the folder moves and the old one is left be
+def keep_jobs():   # JobStore or None: the per-job store's folder (PN_REUSE_DIR/ondevice/split.scan/jobs/<digest>) on a device, None elsewhere (PN_REUSE_DIR unset or PN_REUSE=0). The digest: the tools, the profile and the scan's environment the results depend on (scan_digest's share of them a worker also sees), so a result made by other tools is never read back — the folder moves, and the ones of other tools go (a phone's store is hundreds of MB per app version)
     d = os.environ.get('PN_REUSE_DIR')
     if not store_on(): return None
     h = hashlib.sha256()
@@ -4683,7 +4683,15 @@ def keep_jobs():   # JobStore or None: the per-job store's folder (PN_REUSE_DIR/
     for p in digest_sources():
         h.update(f'\0{os.path.basename(p)}\0'.encode())
         with open(p, 'rb') as f: h.update(hashlib.sha256(f.read()).digest())
-    return JobStore(os.path.join(d, 'ondevice', 'split.scan', 'jobs', h.hexdigest()[:16]))
+    dig = h.hexdigest()[:16]
+    base = os.path.join(d, 'ondevice', 'split.scan', 'jobs')
+    try:   # PEANUTS: the stores of other tools (an app update's, this folder's digest moves with them): deleted, not kept — several hundred MB each on a phone
+        for old in os.listdir(base) if os.path.isdir(base) else []:
+            if old != dig:
+                try: _remove(os.path.join(base, old))
+                except OSError: pass   # another worker is deleting it too: fine
+    except OSError: pass
+    return JobStore(os.path.join(base, dig))
 # PEANUTS end
 
 SPILL = int(os.environ.get('DM_SPLIT_SPILL', 32 << 20))   # bytes: a worker's pickled result larger than this comes back through a file (scan_batch_spilled)

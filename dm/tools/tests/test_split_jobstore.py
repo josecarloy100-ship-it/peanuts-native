@@ -106,6 +106,20 @@ class JobStoreTest(unittest.TestCase):
             self.assertTrue(store.ok)
             self.assertTrue(store.d.startswith(str(self.tmp)))
 
+    def test_the_stores_of_other_tools_go(self):
+        """keep_jobs puts this tools' results in jobs/<digest>: the folders of other tools (an app update's — several hundred MB each on a phone) are deleted, and
+        the store this run makes is the one that stays"""
+        jobs = self.tmp / 'ondevice' / 'split.scan' / 'jobs'
+        old = jobs / '0123456789abcdef'; old.mkdir(parents=True); (old / 'dead.pkl').write_bytes(b'x')
+        stray = jobs / 'stray.pkl'; stray.write_bytes(b'x')
+        with mock.patch.dict(os.environ, {'PN_REUSE_DIR': str(self.tmp)}, clear=False):
+            store = ss.keep_jobs()
+        self.assertTrue(store.ok, 'the store is made')
+        self.assertNotEqual(os.path.basename(store.d), '0123456789abcdef', 'this tools\' folder is its own digest\'s')
+        self.assertFalse(old.exists(), 'the other tools\' store is deleted')
+        self.assertFalse(stray.exists(), 'stray files in the jobs folder are deleted')
+        self.assertTrue(store.d.startswith(str(jobs)), 'and the store is in the jobs folder')
+
     def test_a_folder_that_cannot_be_written_does_not_fail_the_split(self):
         blocker = self.tmp / 'blocker'; blocker.write_text('not a folder')
         with contextlib.redirect_stdout(io.StringIO()) as said:
