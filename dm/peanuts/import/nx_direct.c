@@ -387,8 +387,9 @@ int nximport_extract_exefs(const char *out_dir, const char **inputs, int n_input
     }
     if (!exe_nca || exe_sec < 0) NX_FAIL("the game %s has no ExeFS section", base_title_id);
 
-    // Verify ExeFS hashes as we read it (small: tens of MB)
-    (void)nx_sec_verify(exe_nca, exe_sec, leaf_of(upd ? upd_path : base_path));
+    // Verify ExeFS hashes as we read it (small: tens of MB). Lenient: a block that does not match is named (nx_err, logcat) and kept — the extract
+    // finishes with the bytes the dump holds, as the .nup import's Force Build does; the (void) above already treated a failed setup as best-effort
+    (void)nx_sec_verify_lenient(exe_nca, exe_sec, leaf_of(upd ? upd_path : base_path), 1);
 
     // Measure total ExeFS bytes for progress
     long long total = 0, done = 0;
