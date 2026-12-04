@@ -3757,14 +3757,19 @@ SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
 # each (Team Sonic Racing: 2,116 vertex and 2,399 pixel programs, sumo_shaders)
-def separable_pairs(keys):
+def separable_pairs(read):
     """Single-stage programs (13 Sentinels: each GLSLC output becomes a program with one stage, and BindProgram's stage bits combine vertex and pixel programs per draw; Unreal combines its shaders per draw
     from the pipeline state) have their real pairs only at draw time. vs_pad uses only the union of the locations the paired pixel shaders read, so every single-stage vertex shader is paired with
     a "cover": the fewest pixel shaders whose read locations together equal those of all pixel shaders (greedy, ties go to the smaller key); padded that way, a vertex shader links with any pixel shader.
-    All pairs would be 376 × 375 rows; the cover needs a few rows × 376. No single-stage vertex shader, no cover"""
-    single = [v for v in keys if keys[v][1] == 'vs' and any(s in keys[v][0] for s in SINGLE_STAGE) and '#var' not in keys[v][0]]   # '#var': a GLSLC output of several stages (glslc_program)
+    All pairs would be 376 × 375 rows; the cover needs a few rows × 376. No single-stage vertex shader, no cover.
+    read: (key) → the key's entry (PEANUTS: the entries' files, read one at a time). → (pairs, the pixel keys of the cover)"""
+    single, ps = [], {}
+    for k in read.index:   # PEANUTS: split_tables' index ({key: (path, offset)})
+        v = read(k)
+        if v[1] == 'vs' and any(s in v[0] for s in SINGLE_STAGE) and '#var' not in v[0]: single.append(k)   # '#var': a GLSLC output of several stages (glslc_program)
+        if v[1] == 'ps': ps[k] = v[3]
     if not single: return set(), []
-    cover = pixel_input_cover({k: v[3] for k, v in keys.items() if v[1] == 'ps'})
+    cover = pixel_input_cover(ps)
     return {(v, p) for v in single for p in cover}, cover
 
 SMASH_ARC = struct.pack('<Q', 0xABCDEF9876543210)   # smash_arc.MAGIC (scan_file reads only the first bytes, without importing the reader)
@@ -4131,7 +4136,7 @@ def ue_shaders(d, label):
         out.append((f'{label}#UE{i}', st, ctl, code))
     return out
 
-def mesh_facts(key, st, ctl, code, keys, mesh_pairs):
+def mesh_facts(key, st, ctl, code, keys, mesh_pairs):   # PEANUTS: keys: {key: entry} or a callable (key) → entry (split_tables' read_entry_at: the entries' files, read one at a time)
     """The translator's layout of an NVN2 task / mesh program (dmsh_xlate job "mesh", Ryujinx StructuredIr/MeshShaderInfo.cs; after azmasm/switch2mac nx2_split.py, MIT):
     "local" the workgroup (control +0x58 threads), "mesh" [max vertices (+0x60), max primitives (+0x62), task memory bytes (+0x5a), the per-vertex planes, then -1 and the
     per-primitive values]. The planes come from the SPH's output map in attribute order (byte 0x35 bit 3 the point size, bits 4..7 position x y z w, from byte 0x36 the
@@ -4159,7 +4164,8 @@ def mesh_facts(key, st, ctl, code, keys, mesh_pairs):
     layout = [maxv, maxp, payload, *planes]
     flats, reads = set(), set()
     for ps in pairs:
-        pcode = keys[ps][3] if ps in keys else b''
+        pv = keys(ps) if callable(keys) else keys.get(ps)
+        pcode = pv[3] if pv is not None else b''
         if len(pcode) < 0x38: continue
         imap = [(pcode[0x18 + i // 4] >> (i % 4 * 2)) & 3 for i in range(128)]
         flats.add(tuple(4 + i for i in range(128) if imap[i] == 1 and 4 + i not in planes))
@@ -4602,14 +4608,88 @@ def posix_rel(path, root):   # a file's path in the RomFS, with '/' on every sys
 def scan_batch(jobs):   # scan_file over a batch of jobs, in a pool worker
     return [scan_file(j) for j in jobs]
 
+# PEANUTS begin: the per-job store (JobStore). The phone's split was stopped by the low-memory killer at the same job three times over (ONE PIECE ODYSSEY Deluxe:
+# every rerun listed the game's paks again, re-read the 34 files already scanned and died on the same archive range before reaching the rest; after three kills in
+# one step the split stopped, with most of its work lost). ScanCache resumes finished JOBS, so what this adds is the per-job results themselves, written once as the
+# scan goes: a rerun never re-opens the files the jobs belong to again. The per-file ScanCache (DM_SPLIT_RESUME/full) stays as it was, so a run with the old app
+# keeps resuming exactly as before, and the store is written only on a device (PN_REUSE_DIR).
+class JobStore:
+    """The scan's results kept per job in one folder, written whole (a temporary name, then a rename) as each batch finishes. A result is read back only when the
+    job is still the same: its arguments, and its file's size and modification time — the same check ScanCache's digest makes, per job, so a changed file is
+    scanned again instead of resuming a stale result. Nothing that cannot be written or read (a full folder, an interrupted rename) fails the split: the job is
+    scanned again, as before the store."""
+    def __init__(self, d):
+        self.d = d
+        self.ok = bool(d)
+        if not d: return
+        try: os.makedirs(d, exist_ok=True)
+        except OSError as e:
+            print(f'[RED] the split cannot keep its per-job results in {d} ({e}): it goes on, but a stop will scan the finished files again', flush=True)
+            self.ok = False
+
+    def key(self, job):
+        try: st = os.stat(job[0]); t = (st.st_size, st.st_mtime_ns)
+        except OSError: t = None
+        return hashlib.sha256(repr((job, t)).encode()).hexdigest()
+
+    def path(self, key): return os.path.join(self.d, key + '.pkl')
+
+    def get(self, job):
+        if not self.ok: return None
+        p = self.path(self.key(job))
+        if not os.path.isfile(p): return None
+        try:
+            with open(p, 'rb') as f: r = ResultUnpickler(f).load()
+        except Exception:
+            _remove(p); return None   # a cut write, or a planted file: the job is scanned again
+        if isinstance(r, tuple) and len(r) == 4 and isinstance(r[1], dict) and isinstance(r[3], (dict, str, tuple)): return r
+        _remove(p); return None   # a result that is not one (a planted file, or a type ResultUnpickler must learn): the job is scanned again
+
+    def add(self, job, result):
+        if not self.ok: return
+        p = self.path(self.key(job))
+        try:
+            tmp = p + '.tmp'
+            with open(tmp, 'wb') as f:
+                f.write(pickle.dumps(result, pickle.HIGHEST_PROTOCOL)); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, p)
+        except OSError as e:
+            _remove(p + '.tmp')
+            print(f'[RED] the split cannot keep the job {job[1]}\'s result ({e}): it goes on without it', flush=True)
+            self.ok = False
+
+class KeepJobs:
+    """scan_batch that stores every finished job's result as it comes, and returns the results a rerun can take without reading the job's files again (JobStore).
+    A result is read from the store only when the job's key — its arguments and its file's size and time — is the same as when it was written; a result that does
+    not read back is scanned again. The store is written only on a device (PN_REUSE_DIR, as split_reuse); without it, every job is scanned as before."""
+    def __init__(self, store): self.store = store; self.scanned = 0
+    def __call__(self, jobs):
+        out = []
+        for j in jobs:
+            r = self.store.get(j)
+            if r is None: r = scan_file(j); self.store.add(j, r); self.scanned += 1
+            out.append(r)
+        return out
+
+def store_on():   # PEANUTS: whether the per-job store is this split's cache of scan results (keep_jobs). Then no ScanCache is made: its constructor reads every kept result into memory at once — ONE PIECE ODYSSEY Deluxe's resume died there (3.7 GB, J=1) before the sort began
+    return os.environ.get('PN_REUSE') != '0' and bool(os.environ.get('PN_REUSE_DIR'))
+
+def keep_jobs():   # JobStore or None: the per-job store's folder (PN_REUSE_DIR/ondevice/split.scan/jobs/<digest>) on a device, None elsewhere (PN_REUSE_DIR unset or PN_REUSE=0). The digest: the tools, the profile and the scan's environment the results depend on (scan_digest's share of them a worker also sees), so a result made by other tools is never read back — the folder moves and the old one is left be
+    d = os.environ.get('PN_REUSE_DIR')
+    if not store_on(): return None
+    h = hashlib.sha256()
+    h.update(repr([os.environ.get(k) for k in ('DM_GAME', 'DM_GLSLC_CAPTURE', 'DM_UE_SHADERS', 'DM_PACKER_COMMIT', 'DM_NRO_DIR', 'DM_SPLIT_DECODER')]).encode())
+    if KEEP is not None: h.update(('\0keep\0' + ','.join(sorted(KEEP))).encode())
+    for p in digest_sources():
+        h.update(f'\0{os.path.basename(p)}\0'.encode())
+        with open(p, 'rb') as f: h.update(hashlib.sha256(f.read()).digest())
+    return JobStore(os.path.join(d, 'ondevice', 'split.scan', 'jobs', h.hexdigest()[:16]))
+# PEANUTS end
+
 SPILL = int(os.environ.get('DM_SPLIT_SPILL', 32 << 20))   # bytes: a worker's pickled result larger than this comes back through a file (scan_batch_spilled)
 
-def scan_batch_spilled(jobs):
-    """scan_batch in a pool worker, its result pickled here: ('b', bytes) when small, ('f', path) of a temporary file holding it when larger than SPILL.
-    The pool sends a worker's result back through a pipe in one write; on Windows a write of a very large result (one archive's shaders, hundreds of MB)
-    fails with WinError 87 (ERROR_INVALID_PARAMETER) in multiprocessing's PipeConnection, and the split stopped (Pokemon Pokopia, issue #202).
-    unspill reads it back in the parent and deletes the file"""
-    data = pickle.dumps(scan_batch(jobs), protocol=pickle.HIGHEST_PROTOCOL)
+def spill_results(results):   # PEANUTS: a batch's results pickled for the pool to send back: ('b', bytes) when small, ('f', path) of a temporary file holding it when larger than SPILL
+    data = pickle.dumps(results, protocol=pickle.HIGHEST_PROTOCOL)
     if len(data) <= SPILL: return 'b', data
     import tempfile
     fd, path = tempfile.mkstemp(prefix='dm_split_', suffix='.pkl')
@@ -4618,6 +4698,16 @@ def scan_batch_spilled(jobs):
     except BaseException:
         _remove(path); raise
     return 'f', path
+
+def scan_batch_spilled(jobs):
+    """scan_batch in a pool worker, its result pickled here: ('b', bytes) when small, ('f', path) of a temporary file holding it when larger than SPILL.
+    The pool sends a worker's result back through a pipe in one write; on Windows a write of a very large result (one archive's shaders, hundreds of MB)
+    fails with WinError 87 (ERROR_INVALID_PARAMETER) in multiprocessing's PipeConnection, and the split stopped (Pokemon Pokopia, issue #202).
+    unspill reads it back in the parent and deletes the file"""
+    return spill_results(scan_batch(jobs))
+
+def spill_scan(jobs):   # PEANUTS: scan_batch_spilled with the per-job store: every finished job's result is written as it comes (KeepJobs), so a rerun after a kill never re-reads its files
+    return spill_results(KeepJobs(keep_jobs() or JobStore(None))(jobs))   # no store: scan_batch_spilled's behaviour exactly
 
 def unspill(v):   # scan_batch_spilled's value → scan_batch's result; a file is deleted once read. Read with ResultUnpickler: only the types a scan result holds
     kind, x = v
@@ -4802,7 +4892,7 @@ def pooled(ex, jobs, total, start=0, chunk=1, cache=None, pn=None):   # PEANUTS:
                 kept[first] = r = scan_batch(b); cache.add(first, r); done += len(b)
                 if done == start + len(jobs) or time.monotonic() - shown >= 0.5: print(f'progress: {done}/{total}', flush=True); shown = time.monotonic()
         else:
-            futures = {ex.submit(scan_batch_spilled, b): first for first, b in todo}
+            futures = {ex.submit(spill_scan, b): first for first, b in todo}
             pending = set(futures)
             while pending:   # a timed wait, not as_completed: the count is shown every half second even while one slow range is all that is left
                 finished, pending = cf.wait(pending, timeout=0.5, return_when=cf.FIRST_COMPLETED)
@@ -4943,6 +5033,7 @@ def split_once():   # PEANUTS: was main(); its outputs are written by save
         for nm in names:
             if nm not in v1_names: found += ue_shaders(open(os.path.join(ued, nm), 'rb').read(), f'/ue_shaders/{nm}')   # PEANUTS: v1_names were taken above
         results.append(('main', last_entries(found), var_pairs(found), {}))
+    found = None   # PEANUTS: main's shaders are in results now (last_entries copied their bytes); the list itself (ONE PIECE ODYSSEY Deluxe: 36,338 UE archive shaders, hundreds of MB) is not read again, and holding it through the scan pushed the phone's split into the low-memory killer
     for romfs in dlc_v:
         name = os.path.basename(os.path.normpath(romfs))
         tag = 'aoc/' + (name.removesuffix('.img') if is_image(romfs) else name)
@@ -4977,9 +5068,9 @@ def split_once():   # PEANUTS: was main(); its outputs are written by save
                 if direct: print(f'direct split: {len(direct):,} of {len(todo):,} file jobs read only their recorded containers ({sum(len(t) for t, _ in direct.values()):,} containers, DM_SPLIT_DIRECT); the other {len(todo) - len(direct):,} and the {len(big):,} archive jobs are scanned whole', flush=True)
                 stage(f'reading the {len(want):,} files that hold shaders')
                 try:
-                    out = split_tables(list(results), big, todo, dumps, J, common, zdicts, ScanCache(os.path.join(rd, mode), mdg) if rd else None, targeted=True, direct=direct)
+                    out = split_tables(list(results), big, todo, dumps, J, common, zdicts, ScanCache(os.path.join(rd, mode), mdg) if rd and not store_on() else None, targeted=True, direct=direct, mapout=mapout)   # PEANUTS: the per-job store is the cache on a device (store_on): ScanCache's constructor would read every kept result into memory at once
                     stage('comparing the shaders found with the app\'s list')
-                    why = profile_differs(out, pairsout, psopairsout, version)   # PEANUTS: compare with the profile's active version
+                    why = profile_differs(out, pairsout, psopairsout, version, mapout)   # PEANUTS: compare with the profile's active version
                 except Fallback as e: why = str(e)
                 if not why:   # PEANUTS: a single version can reorder the union profile's records and relocate their sources
                     agreement = f'its tables match the profile for {version}' if version else "its tables are the profile's, byte for byte"   # PEANUTS
@@ -4996,7 +5087,7 @@ def split_once():   # PEANUTS: was main(); its outputs are written by save
         big, todo = scan_jobs(files, mains=main_v, nros=nros)
         stage(f'reading all {len(files):,} of the game\'s files')
         cd = (os.path.join(rd, 'full') if targeted else rd) if rd else None
-        out = split_tables(list(results), big, todo, dumps, J, common, zdicts, ScanCache(cd, scan_digest(inputs, big + todo + mains)) if cd else None)
+        out = split_tables(list(results), big, todo, dumps, J, common, zdicts, ScanCache(cd, scan_digest(inputs, big + todo + mains)) if cd and not store_on() else None, mapout=mapout)   # PEANUTS: as above — the per-job store is the cache on a device, and its digest moves the folder when the tools move
     return out, (pkg, mapout, factsout, pairsout, psopairsout)   # PEANUTS: written by save (main)
 
 class Fallback(Exception): pass   # the targeted scan cannot give the full scan's outputs (split_tables)
@@ -5109,24 +5200,27 @@ def profile_files(files, main_v, version=None):
         return None, 'the profile\'s shader_map.tsv names no shaders (a provisional profile: the full scan finds them)'
     return want, None
 
-def profile_differs(t, pairsout, psopairsout, version=None):
+def profile_differs(t, pairsout, psopairsout, version=None, mapout=None):
     """None when each table the targeted scan made is the profile's byte for byte (the profile's tables are a full scan's of the same build), else which is not.
     A file that holds only shaders found earlier is named in no row's source, but its variations can still pair them (var_pairs, mesh_facts): unless the profile's
     shader_files.tsv lists it, the targeted scan leaves it out, and this comparison sends such a dump to the full scan. A table the profile does not have is not compared.
     A registered build may lack keys of the map (shader_optional.tsv: Mario Kart World 1.8.0 as update 917504 lacks one agl compute program). The targeted scan reads the
-    file each such key's row names, so a key it did not find is not in the dump: the profile's tables less those keys (absent_tables) are what a full scan of it makes"""
+    file each such key's row names, so a key it did not find is not in the dump: the profile's tables less those keys (absent_tables) are what a full scan of it makes.
+    mapout: the map split_tables wrote as its rows were made (t['map'] is None then); it is read back here, one line at a time, as the table it is"""
     # PEANUTS: most profiles have no optional keys. Only read their map for comparison below.
     absent = set()
     optional = optional_keys()
     other_versions = set(GAME.words('shader_versions')) - {version} if version else set()
     if optional or other_versions:
-        have = {r[3] for r in t['rows']}
+        have = {t['read_sig'](k) for k in t['order']} if t.get('read_sig') else {r[3] for r in (t['rows'] or [])}   # PEANUTS: the streamed table's keys, from the index
         with open(GAME.table('shader_map.tsv'), encoding='utf-8') as f:
             for line in f:
                 c = line.split('\t')
                 if len(c) > 4 and c[0].endswith('.bin') and c[3] not in have and (c[3] in optional or profile_source_version(c[4]) in other_versions):
                     absent.add(c[3])
     for name, text in (('shader_map.tsv', t['map']), ('shader_facts.tsv', t['facts']), ('shader_pairs.tsv', t['pairs'] if pairsout else None), ('pso_pairs.tsv', t['pso'] if psopairsout else None)):
+        if name == 'shader_map.tsv' and text is None and mapout and os.path.isfile(mapout):
+            with open(mapout, encoding='utf-8', newline='') as f: text = f.read()   # PEANUTS: the streamed map, read back as the table it is
         p = GAME.table(name)
         if text is None or not os.path.isfile(p): continue
         with open(p, encoding='utf-8', newline='') as f: want = absent_tables(name, f.read(), absent)
@@ -5206,87 +5300,227 @@ def scan_jobs(files, want=None, mains=(), nros=()):
     if want is not None: big, files = [j for j in big if j[1] in want], [f for f in files if f[1] in want]
     return big, files
 
-def split_tables(results, big, files, dumps, J, common, zdicts, cache, targeted=False, direct=None):   # PEANUTS: direct= on-device split support (see file header)
+def split_tables(results, big, files, dumps, J, common, zdicts, cache, targeted=False, direct=None, mapout=None):   # PEANUTS: direct= on-device split support (see file header); mapout= PEANUTS: the map's rows are written here as they are made
     """Scans the jobs (results: main's, which come first) → the split's outputs, the tables as text: {'keys', 'order', 'rows', 'map', 'facts', 'pairs', 'pso', 'files', 'npairs', 'bad', 'summary'}.
-    targeted: Fallback when a Unity serialized file wants a type tree, which a bundle the scan left out may lend. direct: the files read at their recorded containers (direct_targets, DIRECT)"""
-    keys = {}
+    targeted: Fallback when a Unity serialized file wants a type tree, which a bundle the scan left out may lend. direct: the files read at their recorded containers (direct_targets, DIRECT).
+    mapout: when given, the map is written here (the rows stream out one at a time; 'map' is None, and write_outputs leaves it alone)"""
     # First pass: every file; Unity bundles carry type trees, and the Shader trees are collected on the way. Second pass: Unity serialized files without type trees are scanned again with the borrowed trees
     pnm = pn_split()   # PEANUTS: split_reuse.py (issue #120): the plain files' kept results
     pn = pnm.Context(common, zdicts, direct, KEEP, digest_sources(), ResultUnpickler) if pnm else None   # PEANUTS
-    with pool(J, common, {}, zdicts, direct) as ex:   # PEANUTS: direct param above
-        n = len(big) + len(files)
-        results += pooled(ex, big, n, cache=cache)   # PEANUTS begin: the files with pn; when a file scanned to check differs, all of them scanned again
-        try: results += pooled(ex, files, n, len(big), chunk=16, cache=cache, pn=pn)
-        except Exception as e:
-            if not (pnm and isinstance(e, pnm.Stale)): raise
-            pn.forget(cache); results += pooled(ex, files, n, len(big), chunk=16, cache=cache)   # PEANUTS end
+    # PEANUTS begin: the scan itself, with the per-job store: every finished job's result is written as it comes (spill_scan / JobStore), so a rerun after a kill
+    # (the low-memory killer at the same archive range on ONE PIECE ODYSSEY Deluxe: three kills in one step, and the split stopped) never re-reads the files the
+    # never opened again. And no result is held in memory all at once: the worker's payload is dropped as it comes back (the store holds the job's result), and
+    # the streaming sort below reads the results back one at a time. ONE PIECE ODYSSEY Deluxe's resume read its 34 kept results back into memory at once and the
+    # low-memory killer ended it at 3.7 GB before the sort began — three times, and the step stopped. When the store cannot be written (a full folder) the
+    # results are kept in memory as before the store: the split goes on, a stop starts it over.
+    store = keep_jobs()
+    if store:
+        persist = store.ok   # the store holds every job's result: payloads are dropped, and the sort reads the store back one job at a time
+        all_jobs = list(big) + list(files)
+        got = None if persist else [None] * len(all_jobs)
+        todo = [(i, j) for i, j in enumerate(all_jobs) if not os.path.isfile(store.path(store.key(j)))] if persist else list(enumerate(all_jobs))
+        skipped = len(all_jobs) - len(todo)
+        if skipped:
+            print(f'resuming the per-job results: {skipped:,} of {len(all_jobs):,} jobs already scanned ({store.d}); they are not read again', flush=True)
+        done, shown = skipped, 0.0
+        if done: print(f'progress: {done}/{len(all_jobs)}', flush=True); shown = time.monotonic()
+        with pool(J, common, {}, zdicts, direct) as ex:   # PEANUTS: direct param above
+            if isinstance(ex, InProcess):
+                for i, j in todo:
+                    r = KeepJobs(store)([j])[0]
+                    if not persist: got[i] = r   # the store cannot be written: the result is kept here, as before the store
+                    done += 1
+                    if time.monotonic() - shown >= 0.5: print(f'progress: {done}/{len(all_jobs)}', flush=True); shown = time.monotonic()
+            else:
+                futures = {ex.submit(spill_scan, [j]): i for i, j in todo}
+                pending = set(futures)
+                while pending:   # a timed wait, not as_completed: the count is shown every half second even while one slow range is all that is left
+                    finished, pending = cf.wait(pending, timeout=0.5, return_when=cf.FIRST_COMPLETED)
+                    for f in finished:
+                        i = futures[f]
+                        if persist:
+                            kind, x = f.result()   # the payload is not read back: the worker wrote the job's result to the store as it finished
+                            if kind == 'f': _remove(x)
+                        else: got[i] = unspill(f.result())
+                        done += 1
+                        if time.monotonic() - shown >= 0.5: print(f'progress: {done}/{len(all_jobs)}', flush=True); shown = time.monotonic()
+        print(f'scan: {len(todo):,} job(s) scanned, {skipped:,} resumed from {store.d}', flush=True)
+    else:
+        with pool(J, common, {}, zdicts, direct) as ex:   # PEANUTS: direct param above
+            n = len(big) + len(files)
+            results += pooled(ex, big, n, cache=cache)   # PEANUTS begin: the files with pn; when a file scanned to check differs, all of them scanned again
+            try: results += pooled(ex, files, n, len(big), chunk=16, cache=cache, pn=pn)
+            except Exception as e:
+                if not (pnm and isinstance(e, pnm.Stale)): raise
+                pn.forget(cache); results += pooled(ex, files, n, len(big), chunk=16, cache=cache)   # PEANUTS end
     stage('sorting the shaders found')
+    # PEANUTS begin: the dedup, with a sort on disk instead of every shader's control section and code area in memory. ONE PIECE ODYSSEY Deluxe's 36,338 shaders are
+    # about 750 MB of records; kept whole (keys: {key: entry}) plus the results list, the split reached the low-memory killer's RSS (3.7 GB on the S22's 7.2 GB) at the
+    # same archive range three times over, and the step stopped. Each result now goes to a temporary file as its keys are merged into keys' place, and the order is
+    # taken from the index: the same input still gives byte-identical output (the sort's key does not depend on the merge order), and the package writer reads each
+    # record back from its file one at a time (write_outputs). What the tables take off a result — its type trees, the 'defer' files, the unreadable files, the
+    # files a shader was found in, its keys — is taken as the result merges, one result at a time: with the store, a job's records are in memory only while it merges.
+    import tempfile
+    idx = {}   # key -> [path, offset, sig]: where each key's entry is kept (one per temporary file) and the digest of its bytes (the same-key check, without reading the file back)
+    keep = store is not None   # the per-job store's folder (PN_REUSE_DIR, as JobStore): the temporary files go there, the same folder the split already writes
+    tmpdir = None
+    def tmpfile():
+        nonlocal tmpdir
+        if keep:
+            if tmpdir is None:
+                tmpdir = os.path.join(store.d, 'tmp'); os.makedirs(tmpdir, exist_ok=True)
+            fd, p = tempfile.mkstemp(dir=tmpdir, prefix='sort_', suffix='.pkl')
+        else:
+            fd, p = tempfile.mkstemp(prefix='dm_split_sort_', suffix='.pkl')
+        return fd, p
+    def take(v):   # one key's entry (where, stage, control, code, meta) written to its own temporary file; → [path, offset, sig]
+        fd, p = tmpfile()
+        with os.fdopen(fd, 'wb') as f:   # no fsync per shader: the results' own ScanCache syncs every two seconds, and a kill loses nothing it had not written
+            off = f.tell(); f.write(pickle.dumps(v, pickle.HIGHEST_PROTOCOL))
+        return [p, off, v[4][0]]
+    def read_entry_at(key):   # a key's entry back from its temporary file (ResultUnpickler: only the types a scan result holds)
+        p, off = idx[key][0], idx[key][1]
+        with open(p, 'rb') as f: f.seek(off); return ResultUnpickler(f).load()
+    def read_sig_at(key):   # PEANUTS: the entry's digest as the map's column 4 writes it (skey, 16 hex), for the same-key check without reading the file back (profile_differs' absent keys)
+        v = read_entry_at(key)
+        return skey(v[2], v[3])
+    read_entry_at.index = idx   # PEANUTS: separable_pairs iterates the keys through it
+    # PEANUTS: the temporary files are removed once the whole table is made (write_outputs), in one folder on a device (store.d/tmp) and in the system's own
+    # temporary folder elsewhere
+    per_src = collections.Counter(); pairs = set()
     trees, defer = {}, []
-    for rel, uniq, pr, extra in results:
+    bad, hold, have = [], {}, set()   # PEANUTS: what the tables take off each result as it merges: the unreadable files, the files a shader was found in (DM_SPLIT_FILES), every key (the nvn dumps' filter)
+    scanned = {r for _, r, *_ in big + files}
+    def note(rel, uniq, pr, extra):
         if extra == 'defer': defer.append(rel)
         elif isinstance(extra, dict): trees.update(extra)
-    # PEANUTS: targeted, the second pass is tried too (Fire Emblem Engage's unity default resources borrow a tree the targeted bundles or KNOWN_TREES hold: the targeted scan was
-    # abandoned for all 206,874 files); only a file still without a tree falls back, and the tables are compared with the profile's afterwards as always (profile_differs)
-    if defer:
-        # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
-        import unityfs
-        for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
-        byrel = {r: p for p, r in files}
-        with pool(J, common, trees, zdicts) as ex: again = ([scan_file((byrel[r], r)) for r in defer] if isinstance(ex, InProcess) else   # workers' large results through a file (scan_batch_spilled)
-                     [x for v in ex.map(scan_batch_spilled, [[(byrel[r], r)] for r in defer]) for x in unspill(v)])
-        for rel, uniq, pr, extra in again:
-            if extra == 'defer' and targeted: raise Fallback(f'found Unity serialized files without type trees ({rel}), whose trees may come from files it left out')   # PEANUTS: targeted (above)
-            if extra == 'defer': red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
-        results = [r for r in results if r[3] != 'defer'] + again
-    if dumps:
-        have = {k for _, uniq, _, _ in results for k in uniq}
-        dumps = [d for d in dumps if skey(d[2], d[3]) not in have]
-        results.append(('nvn_shdump', last_entries(dumps), var_pairs(dumps), {}))
-    bad = [extra[1] for *_, extra in results if isinstance(extra, tuple) for _ in range(extra[2] if len(extra) > 2 else 1)]   # pyright: ignore[reportGeneralTypeIssues]  # PEANUTS: scan_file/ue_packages emit only ('unreadable', reason[, count]) tuples
-    scanned = {r for _, r, *_ in big + files}
-    holding = list(dict.fromkeys(rel for rel, uniq, pr, _ in results if (uniq or pr) and rel in scanned))   # the files any shader was found in (DM_SPLIT_FILES), in scan order
-    per_src = collections.Counter(); pairs = set()
-    for rel, uniq, pr, _ in results:
-        pairs |= pr
+        elif isinstance(extra, tuple): bad.extend([extra[1]] * (extra[2] if len(extra) > 2 else 1))   # pyright: ignore[reportGeneralTypeIssues]  # PEANUTS: scan_file/ue_packages emit only ('unreadable', reason[, count]) tuples
+        if uniq: have.update(uniq)
+        if (uniq or pr) and rel in scanned: hold.setdefault(rel, None)
+    def merge(rel, uniq, pr):
+        pairs.update(pr)
         for key, v in uniq.items():
-            if key in keys:
-                old = keys[key]
-                if old[4][0] != v[4][0]: red(f'key {key} is the same but the control section or code area differs ({v[0]} / {old[0]})')
-                if old[0].startswith('/aoc/') and not v[0].startswith('/aoc/'): per_src[group(old[0])] -= 1; keys[key] = v; per_src[group(v[0])] += 1
+            old = idx.get(key)
+            if old is not None:
+                oldw = read_entry_at(key)[0]
+                if old[2] != v[4][0]: red(f'key {key} is the same but the control section or code area differs ({v[0]} / {oldw})')
+                if oldw.startswith('/aoc/') and not v[0].startswith('/aoc/'):
+                    per_src[group(oldw)] -= 1; idx[key] = take(v); per_src[group(v[0])] += 1
                 continue
-            keys[key] = v; per_src[group(v[0])] += 1
-    del results
+            idx[key] = take(v); per_src[group(v[0])] += 1
+    def process(r):   # one scan result: what the tables take off it, then its keys into the on-disk index
+        rel, uniq, pr, extra = r
+        note(rel, uniq, pr, extra)
+        merge(rel, uniq, pr)
+    try:
+        for r in results: process(r)   # main's and the DLC's shaders, as they come
+        if store:
+            if persist:
+                for j in all_jobs:   # the scan's jobs, in job order as pooled's results are: one result in memory at a time, dropped after it merges
+                    r = store.get(j)
+                    if r is None:
+                        r = scan_file(j)   # gone, cut or planted between the scan and here: scanned once more, in this process
+                        store.add(j, r)
+                    process(r); del r
+            else:
+                for r in got: process(r)
+            got = None
+        del results
+        if defer:
+            # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
+            import unityfs
+            for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
+            byrel = {r: p for p, r in files}
+            with pool(J, common, trees, zdicts) as ex: again = ([KeepJobs(store)([(byrel[r], r)])[0] if store else scan_batch([(byrel[r], r)])[0] for r in defer] if isinstance(ex, InProcess) else   # workers' large results through a file (scan_batch_spilled); no store: scan_batch, as pooled's own
+                         [x for v in ex.map(spill_scan, [[(byrel[r], r)] for r in defer]) for x in unspill(v)])
+            # PEANUTS: targeted, the second pass is tried too (Fire Emblem Engage's unity default resources borrow a tree the targeted bundles or KNOWN_TREES hold: the targeted scan was
+            # abandoned for all 206,874 files); only a file still without a tree falls back, and the tables are compared with the profile's afterwards as always (profile_differs)
+            for rel, uniq, pr, extra in again:
+                if extra == 'defer' and targeted: raise Fallback(f'found Unity serialized files without type trees ({rel}), whose trees may come from files it left out')   # PEANUTS: targeted (above)
+                if extra == 'defer': red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
+            for r in again: process(r)
+        if dumps:
+            dumps = [d for d in dumps if skey(d[2], d[3]) not in have]
+            process(('nvn_shdump', last_entries(dumps), var_pairs(dumps), {}))
+    except BaseException:
+        if tmpdir: _remove(tmpdir)   # PEANUTS: a scan that fell back (targeted's Unity files without trees) or was red-lined leaves no temporary files behind
+        raise
+    holding = list(hold)   # the files any shader was found in (DM_SPLIT_FILES), in scan order
     mesh_pairs = {x for x in pairs if x[2:] in (('mesh',), ('task',))}; pairs -= mesh_pairs
     prog = {(a, b) for a, b, *t in pairs if t} - pairs; pairs = {x for x in pairs if len(x) == 2}
-    sp, cover = separable_pairs(keys); pairs |= sp
-    if cover: print(f'single-stage programs: {len({v for v, _ in sp}):,} vertex shaders are paired with a cover of {len(cover)} pixel shader(s) ({" ".join(cover)})')
-    order = sorted(keys, key=lambda k: (group(keys[k][0]), keys[k][0], k))   # the same input gives byte-identical output
+    sp, cover = separable_pairs(read_entry_at); pairs |= sp   # the single-stage programs' covers (separable_pairs)
+    order = sorted(idx, key=lambda k: (group(read_entry_at(k)[0]), k))   # the same input gives byte-identical output
     for key in order:
-        if keys[key][4][1]: red(f'key {key}: {keys[key][4][1]}')
-    recs = collections.Counter(); rows = []; facts = {}; stat = collections.Counter()
-    for key in order:
-        where, st, ctl, code, _ = keys[key]
-        name = f'{st}_{group(where)}.bin'
-        rows.append((name, recs[name], STAGE_NAME[st], key, where)); recs[name] += 1; stat[st] += 1
-        if st == 'cs':
-            # NVN2: the thread group at +0x58 (32 1 1 in Donkey Kong Bananza's effects); shared memory taken from +0x64, not yet seen nonzero (unverified)
-            at = (0x58, 0x64) if nvn2_ctl(ctl) else (0x748, 0x754)
-            x, y, z = struct.unpack_from('<3I', ctl, at[0]); sh = struct.unpack_from('<I', ctl, at[1])[0]
-            if not x * y * z: red(f'compute shader {key}: control +{at[0]:#x} thread group is 0 ({where})')
-            facts[key] = {'local': [x, y, z], 'shared': (sh + 15) // 16 * 16}
-        if st in ('ts', 'ms'): facts[key] = mesh_facts(key, st, ctl, code, keys, mesh_pairs)
-    kinds = ' / '.join(k for k, hit in (('BNSH / BAHS', any('#BNSH@' in r[4] or '#BAHS@' in r[4] for r in rows)), ('Unity Shader', any('#var' in r[4] and '#PMAP@' not in r[4] and '#BNSH@' not in r[4] and '#MSHD#' not in r[4] and '#SDF#' not in r[4] and '#GLSLC@' not in r[4] and '#SNVN@' not in r[4] and '#ZFX#' not in r[4] for r in rows)),   # PEANUTS: '#ZFX#' (zfx_shaders)
-                                        ('Blobfish ZFX', any('#ZFX#' in r[4] for r in rows)),   # PEANUTS: SERZ shader packages in .hvp archives (hvp_shaders)
-                                        ('Retro Studios SNVN', any('#SNVN@' in r[4] for r in rows)),
-                                        ('phx PMAP', any('#PMAP@' in r[4] for r in rows)), ('MSHD', any('#MSHD#' in r[4] for r in rows)), ('GLSLC', any('#GLSLC@' in r[4] for r in rows)), ('RE Engine SDF', any('#SDF#' in r[4] for r in rows)),
-                                        ('MT Framework SPK', any('#MTSPK@' in r[4] for r in rows)), ('MonoGame MGFX', any('#MGFX@' in r[4] for r in rows)),
-                                        ('PlatinumGames shader objects', any('#PGSO' in r[4] for r in rows)),
-                                        ('Snowdrop shader objects', any('#SNOWDROP@' in r[4] for r in rows)),
-                                        ('Needle', any('#NEEDLE@' in r[4] for r in rows)),
-                                        ('Unreal Engine shader code archives', any('#UE' in r[4] for r in rows))) if hit)
-    tmap = (f'# kind: evidence  {NOTE} ({kinds} in RomFS + main) → control section + code area keys (dm/gfx/tools/shader_split.py)\n'
-            '# column 5 records where each key first appears; no PC shader pairing supplied\n'
-            'package\tindex\tstage\tdm_ctl_sha16\tsource\n' + ''.join('\t'.join(map(str, r)) + '\n' for r in rows))
+        v = read_entry_at(key)
+        if v[4][1]: red(f'key {key}: {v[4][1]}')
+    ps_cover = None   # PEANUTS: the pixel shaders separable_pairs' cover needs, read back one at a time when a mesh program's facts need them (mesh_facts)
+    facts = {}; stat = collections.Counter(); nsh = 0; recs = collections.Counter()
+    kind_flags = collections.Counter()   # PEANUTS: the 'kinds' names a row's source holds, taken as the rows are written (the map's header line), not from a rows list kept in memory
+    def unity_kind(w): return '#var' in w and '#PMAP@' not in w and '#BNSH@' not in w and '#MSHD#' not in w and '#SDF#' not in w and '#GLSLC@' not in w and '#SNVN@' not in w and '#ZFX#' not in w   # PEANUTS: '#ZFX#' (zfx_shaders)
+    if mapout: os.makedirs(os.path.dirname(os.path.abspath(mapout)), exist_ok=True)   # the output folder may not exist yet (a test's, the app's)
+    map_f = open(mapout + '.tmp', 'w', encoding='utf-8', newline='') if mapout else None   # the map's rows, written one at a time as they are made (the app's split; the mod's scan keeps them in memory)
+    rows = []
+    try:
+        for key in order:
+            where, st, ctl, code, _ = read_entry_at(key)
+            name = f'{st}_{group(where)}.bin'
+            row = (name, recs[name], STAGE_NAME[st], key, where)
+            if map_f: map_f.write('\t'.join(map(str, row)) + '\n')
+            else: rows.append(row)
+            recs[name] += 1; stat[st] += 1; nsh += 1
+            w = where
+            if '#BNSH@' in w or '#BAHS@' in w: kind_flags['bnd'] = 1
+            if unity_kind(w): kind_flags['unity'] = 1
+            if '#ZFX#' in w: kind_flags['zfx'] = 1
+            if '#SNVN@' in w: kind_flags['snvn'] = 1
+            if '#PMAP@' in w: kind_flags['pmap'] = 1
+            if '#MSHD#' in w: kind_flags['mshd'] = 1
+            if '#GLSLC@' in w: kind_flags['glslc'] = 1
+            if '#SDF#' in w: kind_flags['sdf'] = 1
+            if '#MTSPK@' in w: kind_flags['mtspk'] = 1
+            if '#MGFX@' in w: kind_flags['mgfx'] = 1
+            if '#PGSO' in w: kind_flags['pgso'] = 1
+            if '#SNOWDROP@' in w: kind_flags['snowdrop'] = 1
+            if '#NEEDLE@' in w: kind_flags['needle'] = 1
+            if '#UE' in w: kind_flags['ue'] = 1
+            if st == 'cs':
+                # NVN2: the thread group at +0x58 (32 1 1 in Donkey Kong Bananza's effects); shared memory taken from +0x64, not yet seen nonzero (unverified)
+                at = (0x58, 0x64) if nvn2_ctl(ctl) else (0x748, 0x754)
+                x, y, z = struct.unpack_from('<3I', ctl, at[0]); sh = struct.unpack_from('<I', ctl, at[1])[0]
+                if not x * y * z: red(f'compute shader {key}: control +{at[0]:#x} thread group is 0 ({where})')
+                facts[key] = {'local': [x, y, z], 'shared': (sh + 15) // 16 * 16}
+            if st in ('ts', 'ms'):
+                # PEANUTS: mesh_facts reads the code of the pixel shaders the program's variation draws it with; the covers (pixel_input_cover) and these entries are
+                # read back one at a time, not held whole (ONE PIECE ODYSSEY Deluxe: 36,338 shaders, about 750 MB of records)
+                if ps_cover is None and cover: ps_cover = {k: read_entry_at(k)[3] for k in cover}
+                facts[key] = mesh_facts(key, st, ctl, code, read_entry_at, mesh_pairs)
+    finally:
+        if map_f: map_f.close()
+    kinds = ' / '.join(k for k, hit in (('BNSH / BAHS', kind_flags['bnd']), ('Unity Shader', kind_flags['unity']),   # PEANUTS: '#ZFX#' (zfx_shaders)
+                                        ('Blobfish ZFX', kind_flags['zfx']),   # PEANUTS: SERZ shader packages in .hvp archives (hvp_shaders)
+                                        ('Retro Studios SNVN', kind_flags['snvn']),
+                                        ('phx PMAP', kind_flags['pmap']), ('MSHD', kind_flags['mshd']), ('GLSLC', kind_flags['glslc']), ('RE Engine SDF', kind_flags['sdf']),
+                                        ('MT Framework SPK', kind_flags['mtspk']), ('MonoGame MGFX', kind_flags['mgfx']),
+                                        ('PlatinumGames shader objects', kind_flags['pgso']),
+                                        ('Snowdrop shader objects', kind_flags['snowdrop']),
+                                        ('Needle', kind_flags['needle']),
+                                        ('Unreal Engine shader code archives', kind_flags['ue'])) if hit)
+    tmap = None
+    if map_f:   # the map's header (the kinds line) goes in front of the rows already written
+        with open(mapout, 'w', encoding='utf-8', newline='') as f:
+            f.write(f'# kind: evidence  {NOTE} ({kinds} in RomFS + main) → control section + code area keys (dm/gfx/tools/shader_split.py)\n'
+                    '# column 5 records where each key first appears; no PC shader pairing supplied\n'
+                    'package\tindex\tstage\tdm_ctl_sha16\tsource\n')
+            with open(mapout + '.tmp', 'r', encoding='utf-8', newline='') as g:
+                while True:
+                    c = g.read(1 << 20)
+                    if not c: break
+                    f.write(c)
+        _remove(mapout + '.tmp')
+    elif rows:   # no mapout (the mod's scan): the map as text, as before
+        tmap = (f'# kind: evidence  {NOTE} ({kinds} in RomFS + main) → control section + code area keys (dm/gfx/tools/shader_split.py)\n'
+                '# column 5 records where each key first appears; no PC shader pairing supplied\n'
+                'package\tindex\tstage\tdm_ctl_sha16\tsource\n' + ''.join('\t'.join(map(str, r)) + '\n' for r in rows))
     # Hand-written facts the machine code cannot give (the profile's shader_facts_manual.tsv, same row format) are merged over the generated ones, so the table stays reproducible
     manual = GAME.table('shader_facts_manual.tsv')
     if os.path.exists(manual):
@@ -5298,11 +5532,11 @@ def split_tables(results, big, files, dumps, J, common, zdicts, cache, targeted=
               + ''.join(f'{a}\t{b}\n' for a, b in sorted(pairs)))
     tpso = ('# kind: evidence  supplemental vertex / pixel shader pairs (BAHS program variations and legacy Unity pass-input covers) for vertex output padding and the pipeline prebuild (generated by dm/gfx/tools/shader_split.py, do not edit): vertex key <TAB> pixel key\n'
             + ''.join(f'{a}\t{b}\n' for a, b in sorted(prog - pairs)))
-    summary = (f'shaders: {len(rows)} (' + ', '.join(f'{STAGE_NAME[s]} {n}' for s, n in sorted(stat.items())) + '); sources ' + ', '.join(f'{g} {n}' for g, n in per_src.most_common())
+    summary = (f'shaders: {nsh} (' + ', '.join(f'{STAGE_NAME[s]} {n}' for s, n in sorted(stat.items())) + '); sources ' + ', '.join(f'{g} {n}' for g, n in per_src.most_common())
                + f'; compute shader answers {len(facts)} rows')
     tfiles = ('# kind: evidence  the RomFS files the split found shaders in, first appearances or not (generated by dm/gfx/tools/shader_split.py with DM_SPLIT_FILES, do not edit): '
               'the targeted split reads these and the files shader_map.tsv names\n' + ''.join(r + '\n' for r in holding))
-    return {'keys': keys, 'order': order, 'rows': rows, 'map': tmap, 'facts': tfacts, 'pairs': tpairs, 'pso': tpso, 'files': tfiles, 'npairs': len(pairs), 'bad': bad, 'summary': summary}
+    return {'keys': idx, 'read_entry': read_entry_at, 'read_sig': read_sig_at, 'order': order, 'rows': rows or None, 'map': tmap, 'facts': tfacts, 'pairs': tpairs, 'pso': tpso, 'files': tfiles, 'npairs': len(pairs), 'bad': bad, 'summary': summary}
 
 def write_outputs(t, pkg, mapout, factsout, pairsout, psopairsout):
     """The package (each record written as it is made: the package is never in memory whole) and the tables of split_tables"""
@@ -5310,24 +5544,32 @@ def write_outputs(t, pkg, mapout, factsout, pairsout, psopairsout):
     if bad: print(f'[RED] {len(bad)} file(s) could not be read, their shaders are left out (first: {bad[0]})', flush=True)   # build_ipa_from_nsp.py reads this line
     for why in bad: print(f'unreadable: {why}', flush=True)   # each one, also those a resumed split kept: the phone's shaders step says why the map differs (PackService.splitMatchesProfile)
     keys = t['keys']
+    read_entry = t.get('read_entry')   # PEANUTS: split_tables' reader of the entries' files (one argument); a plain dict (a test's result) has none
     os.makedirs(pkg, exist_ok=True)
     for f in os.listdir(pkg):
         if f.endswith('.bin'): os.unlink(os.path.join(pkg, f))
-    outs = {}; kept = 0
+    outs = {}; kept = 0; nsh = 0   # PEANUTS: t['rows'] is gone (the rows stream out one at a time, split_tables): the package names are taken from each entry's stage and source,
+    # and the map's rows from the map itself, one at a time (the record's name is the row's first column)
     try:
-        for (name, *_), key in zip(t['rows'], t['order']):
-            _, _, ctl, code, (_, _, whole) = keys[key]
+        read = read_entry or (lambda k: keys[k])
+        for key in t['order']:   # PEANUTS: the rows stream out one at a time (split_tables): the package names are taken from each entry's stage and source, and the
+            where, st, ctl, code, (_, _, whole) = read(key)   # map's rows from the map itself (its first column is the record's name), so nothing is held in memory
+            name = f'{st}_{group(where)}.bin'
             if name not in outs: outs[name] = open(os.path.join(pkg, name), 'wb')
             outs[name].write(package_record(ctl, code) if whole else EMPTY_RECORD); kept += whole
+            nsh += 1
+            if isinstance(keys, dict) and isinstance(next(iter(keys.values())), list) and os.path.isfile(keys[key][0]):
+                try: os.unlink(keys[key][0])   # PEANUTS: the sort's temporary file, read: it goes
+                except OSError: pass
     finally:
         for f in outs.values(): f.close()
     sel = os.path.join(pkg, 'selected.txt')   # the keys whose code the package holds (DM_SPLIT_SELECTED): the phone's shaders step splits again when its selection needs others
     if KEEP is not None:
         with open(sel, 'w', encoding='utf-8', newline='\n') as f: f.write(''.join(k + '\n' for k in sorted(KEEP)))
     elif os.path.exists(sel): os.unlink(sel)
-    if KEEP is not None: print(f'package: the code of {kept:,} of {len(t["rows"]):,} shaders (DM_SPLIT_SELECTED: the profile\'s shader_seen.tsv and their pixel shaders); the others are empty records', flush=True)
+    if KEEP is not None: print(f'package: the code of {kept:,} of {nsh:,} shaders (DM_SPLIT_SELECTED: the profile\'s shader_seen.tsv and their pixel shaders); the others are empty records', flush=True)
     for path, text in ((mapout, t['map']), (factsout, t['facts']), (pairsout, t['pairs']), (psopairsout, t['pso']), (os.environ.get('DM_SPLIT_FILES'), t['files'])):
-        if path:
+        if path and text is not None:   # PEANUTS: the map was written as its rows were made (split_tables' mapout): nothing to write here
             with open(path, 'w', encoding='utf-8', newline='\n') as f: f.write(text)   # the same bytes on every system (Windows: no CR LF, no cp1252)
     print(t['summary'] + (f'; variation pairs {t["npairs"]}' if pairsout else ''))
 

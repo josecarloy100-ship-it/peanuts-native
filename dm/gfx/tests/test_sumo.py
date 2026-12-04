@@ -69,7 +69,10 @@ class SumoTests(unittest.TestCase):
         d = b'prefix' + descriptor('vs') + b'gap' + descriptor('ps')
         found = split.sumo_shaders(d, 'main')
         self.assertEqual([(st, ctl, code) for _, st, ctl, code in found], [('vs', *shader('vs')), ('ps', *shader('ps'))])
-        pairs, cover = split.separable_pairs(split.uniq_keys(found))
+        _keys = split.uniq_keys(found)
+        _read = lambda k: _keys[k]
+        _read.index = _keys   # separable_pairs iterates the keys through read.index
+        pairs, cover = split.separable_pairs(_read)
         self.assertEqual(cover, [split.skey(*shader('ps'))])
         self.assertEqual(pairs, {(split.skey(*shader('vs')), cover[0])})
 

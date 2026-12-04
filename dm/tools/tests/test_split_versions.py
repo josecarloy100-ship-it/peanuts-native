@@ -47,7 +47,8 @@ class Versions(unittest.TestCase):
     def split(self, name, versions, targeted, direct=False, files=None):
         out = self.tmp / 'out' / name
         env = dict(os.environ, DM_GAME=GAME, DM_GAMES_DIR=str(self.tmp / 'profiles'), J='1', DM_SPLIT_SELECTED='0')
-        for k in ('DM_SPLIT_RESUME', 'DM_SPLIT_TARGETED', 'DM_SPLIT_FILES', 'DM_SPLIT_DIRECT', 'DM_SPLIT_DIFF_DIR'): env.pop(k, None)
+        for k in ('DM_SPLIT_RESUME', 'DM_SPLIT_TARGETED', 'DM_SPLIT_FILES', 'DM_SPLIT_DIRECT'): env.pop(k, None)
+        env['DM_SPLIT_DIFF_DIR'] = str(self.tmp / 'diff')
         if targeted: env['DM_SPLIT_TARGETED'] = '1'
         if direct: env['DM_SPLIT_DIRECT'] = '1'
         if files: env['DM_SPLIT_FILES'] = str(files)

@@ -78,7 +78,10 @@ class SnowdropTests(unittest.TestCase):
         for (_, stage, ctl, code) in found:
             self.assertEqual((ctl, code), shader(stage))
         self.assertEqual(split.var_pairs(found), set())
-        self.assertEqual(len(split.separable_pairs(split.uniq_keys(found))[0]), 1)
+        _keys = split.uniq_keys(found)
+        _read = lambda k: _keys[k]
+        _read.index = _keys   # separable_pairs iterates the keys through read.index
+        self.assertEqual(len(split.separable_pairs(_read)[0]), 1)
 
     def test_scan_selects_by_berg_magic(self):
         data = archive(record(b''.join(shader('ps'))))
