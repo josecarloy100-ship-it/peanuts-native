@@ -54,10 +54,13 @@ typedef struct NxComp { NxCompEntry *e; uint32_t n; uint64_t total, table_off; N
 void nx_comp_cache_free(NxCompCache *c);
 // A check of a section's raw bytes against the hash layers its NCA carries (nx_verify.c, set by nx_sec_verify; the importer only, the run-time reader never
 // sets one): read() is called after every nx_sec_read_raw of the section with the bytes read, from any thread, and fails (-1 with the reason) when they do
-// not match; free() when the NCA is closed
+// not match; free() when the NCA is closed. note() is set only by a lenient (Force Build) check: it is called, with the message the check would have made
+// the error, each time a block that does not match is kept — the importer writes it into its sidecar report (force_note)
 typedef struct NxCheck {
     int (*read)(struct NxCheck *k, struct NxNca *n, int sec, uint64_t off, const uint8_t *buf, size_t len);
     void (*free)(struct NxCheck *k);
+    void (*note)(void *user, const char *what, const char *why);
+    void *note_user;
 } NxCheck;
 typedef struct NxSection {
     int present, fs_type /* NX_FS_ROMFS 0, NX_FS_PFS0 1 */, hash_type, crypt_type /* 1 none 2 xts 3 ctr 4 bktr */;
@@ -106,8 +109,14 @@ int nx_sec_read_unchecked(NxNca *n, int sec, uint64_t off, void *buf, size_t len
 // table, each block of a level against its hash one level up, from the master hash in the fs header down. From then on every raw read of the data level is
 // checked against them as it is read (NxCheck); each block once. what names the file in the messages ("<file>: the update v131072"). 0 ok, also for a section
 // that has no hash layers this reader knows (nothing is checked then); -1 when a level does not match or cannot be read: the file is damaged or incomplete.
-// A patch (BKTR) section is set up after nx_nca_set_base: its levels are read through the patched image
-int nx_sec_verify(NxNca *n, int sec, const char *what);
+// A patch (BKTR) section is set up after nx_nca_set_base: its levels are read through the patched image.
+// lenient (Force Build): a check that does not match is named through nx_err and the section is NOT marked checked, so the reads keep going and the build
+// finishes; the bytes that did not match stay unmarked. Structural damage (a level that cannot be read, a table outside the section) is still fatal.
+int nx_sec_verify_lenient(NxNca *n, int sec, const char *what, int lenient);
+static inline int nx_sec_verify(NxNca *n, int sec, const char *what) { return nx_sec_verify_lenient(n, sec, what, 0); }
+// The importer's sidecar report hook (nximport.c's force_note): a lenient check calls it, with the message the error would have been, each time it keeps a
+// mismatch. Set once before the import's reads (nximport.c sets it when force_build), NULL to stop
+void nx_sec_set_note(void (*note)(void *, const char *, const char *), void *user);
 void nx_sec_check_count(const NxNca *n, int sec, uint64_t *checked, uint64_t *blocks);   // data blocks checked so far, of how many (0, 0: no check)
 // Loads a compressed section's table now (it is otherwise loaded on the first read, which is not thread-safe). 0 ok; a plain section: nothing to do.
 int nx_sec_prepare(NxNca *n, int sec);

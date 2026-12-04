@@ -131,6 +131,10 @@ static void force_note(Job *j, const char *fmt, ...) {
     fflush(j->force_report);
     va_end(ap);
 }
+// The NxCheck note hook (nx_verify.c's lenient checks): "<what> is damaged: <why>", the text the error would have been, into the report
+static void force_report_note(void *user, const char *what, const char *why) {
+    force_note((Job *)user, "%s is damaged: %s: the bytes are kept as they are", what, why);
+}
 
 // A file of the container hashed whole (an NSZ's small plain NCAs: its meta and control) → 0 when its SHA-256 is want (and, with name, starts as its
 // name says), else -1 with the reason
@@ -162,14 +166,19 @@ static void title_what(const NxTitle *t, char *out, size_t n) {
 
 // A plain NCA's sections the writer reads, checked as they are read against the NCA's own hash layers (nx_sec_verify): its ExeFS, and its RomFS unless that
 // is a patch, whose levels are read through the patched image (the update loop sets it up after nx_nca_set_base). Its size first, as its header gives it
-// (job_nca compared the entry with the CNMT's record before it opened the NCA)
-static int nca_checks(NxNca *n, const NxTitle *t, const NxEntry *e) {
+// (job_nca compared the entry with the CNMT's record before it opened the NCA). lenient (Force Build): a hash level or the fs header that does not match is
+// named through nx_err and the section is set up anyway — the reads go on, the mismatch is kept — instead of the build stopping
+static int nca_checks(Job *j, NxNca *n, const NxTitle *t, const NxEntry *e) {
     char what[320]; title_what(t, what, sizeof what);
     uint64_t hs; memcpy(&hs, n->hdr + 0x208, 8);
-    if (hs != e->size) { nx_err("%s is damaged: %s is %llu bytes, its header says %llu", what, e->name, (unsigned long long)e->size, (unsigned long long)hs); return -1; }
+    if (hs != e->size) {
+        if (j->force) force_note(j, "%s: %s is %llu bytes, its header says %llu: the bytes are kept as they are", what, e->name, (unsigned long long)e->size, (unsigned long long)hs);
+        else { nx_err("%s is damaged: %s is %llu bytes, its header says %llu", what, e->name, (unsigned long long)e->size, (unsigned long long)hs); return -1; }
+    }
+    int lenient = j->force;
     int ex = nx_nca_find_section(n, NX_FS_PFS0), ro = nx_nca_find_section(n, NX_FS_ROMFS);
-    if (ex >= 0 && nx_sec_verify(n, ex, what)) return -1;
-    if (ro >= 0 && n->sec[ro].crypt_type != 4 && nx_sec_verify(n, ro, what)) return -1;
+    if (ex >= 0 && nx_sec_verify_lenient(n, ex, what, lenient)) return -1;
+    if (ro >= 0 && n->sec[ro].crypt_type != 4 && nx_sec_verify_lenient(n, ro, what, lenient)) return -1;
     return 0;
 }
 
@@ -196,7 +205,7 @@ static NxNca *job_nca(Job *j, const NxTitle *t, const char *id, const uint8_t sh
     }
     // PEANUTS fix (AUDIT #1): nx_nca_open can succeed with key_ok 0 (no titlekey/area key: key_why says why); it still opened the NCA's sections, so they must be closed here too
     if (!n->key_ok) { nx_err("%s in %s: %s", nm, c->path, n->key_why); nx_nca_close(n); nx_ncz_close(z); return NULL; }
-    if (!z && nca_checks(n, t, e)) { if (!j->force) goto fail; force_note(j, "%s in %s: its own hash levels do not match its bytes: the bytes are kept as they are", nm, c->path); }
+    if (!z && nca_checks(j, n, t, e)) { if (!j->force) goto fail; force_note(j, "%s in %s: its own hash levels do not match its bytes: the bytes are kept as they are", nm, c->path); }
     if (z) {
         uint8_t got[32];
         // its keys are the ones the ticket or prod.keys give (never a key of its own: a compressed file opens only where its uncompressed one would)
@@ -629,6 +638,7 @@ static int nximport_write_nup_take_mode(const char *out_nup, const char **inputs
     if (!(src = calloc((size_t)n_inputs, sizeof *src)) || !(j = calloc(1, sizeof *j))) { nx_err("out of memory"); goto out; }
     for (int i = 0; i < n_inputs; i++) src[i].c.fd = -1;
     j->progress = progress; j->user = user; j->force = force_build; j->force_report = force_report;
+    if (force_build) nx_sec_set_note(force_report_note, j);   // a lenient check's kept mismatches go into the report (nx_verify.c)
     if (progress) progress(user, "probe", 0, 0);
     for (int i = 0; i < n_inputs; i++) {
         if (nx_container_open(&src[i].c, inputs[i])) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED INPUT: %s\nReason: %s\n\n", inputs[i], nximport_last_error()); continue; }
@@ -695,7 +705,7 @@ static int nximport_write_nup_take_mode(const char *out_nup, const char **inputs
                 // the patched image against the update's own hash levels (an NCZ was checked whole already): what the update carries and what it maps from the
                 // base, as the writer reads it. The base's bytes are checked against the base's levels on the way (bktr_read), so each file is named for its own
                 // PEANUTS: over a base with no RomFS every byte it checks is the update's own
-                if (!j->ncz[j->nncas - 1]) { char what[320]; title_what(t, what, sizeof what); if (nx_sec_verify(pn, ro, what)) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: BKTR content verification failed\nReason: %s\n\n", t->version, nximport_last_error()); continue; } }
+                if (!j->ncz[j->nncas - 1]) { char what[320]; title_what(t, what, sizeof what); if (nx_sec_verify_lenient(pn, ro, what, force_build)) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: BKTR content verification failed\nReason: %s\n\n", t->version, nximport_last_error()); continue; } }
             }
             NxNode *exefs = ex >= 0 ? nx_pfs0_tree(pn, ex) : NULL; if (ex >= 0 && !exefs) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: cannot read ExeFS\nReason: %s\n\n", t->version, nximport_last_error()); continue; }
             NxNode *romfs = ro >= 0 ? nx_romfs_tree(pn, ro) : NULL; if (ro >= 0 && !romfs) { nx_node_free(exefs); if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: cannot read RomFS\nReason: %s\n\n", t->version, nximport_last_error()); continue; }
@@ -742,6 +752,7 @@ static int nximport_write_nup_take_mode(const char *out_nup, const char **inputs
         }
 out:
 fail:
+    nx_sec_set_note(NULL, NULL);   // the report hook goes with the import (its Job is freed below)
     if (j) {
         for (int p = 0; p < j->npk; p++) { nx_node_free(j->pk[p].root); free(j->pk[p].meta); }   // the package's meta block (#158)
         for (int i = 0; i < j->nncas; i++) { nx_nca_close(&j->ncas[i]); nx_ncz_close(j->ncz[i]); }   // an NCZ's temporary file goes with it

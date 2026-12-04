@@ -42,15 +42,37 @@ typedef struct Verify {
     _Atomic uint64_t *done;  // a bit per block: checked
     const char *part;        // "RomFS" or "ExeFS", for the messages
     char what[320];          // "<file>: the update v131072"
+    int lenient;             // Force Build: a mismatch is named through nx_err and the block left unchecked (the reads go on), not fatal
+    uint64_t last_bad;       // the block the last naming was about (the same block is not named again)
+    void (*note)(void *, const char *, const char *); void *note_user;   // the importer's sidecar report (force_note), when a lenient check keeps a mismatch
 } Verify;
 
-// "<what> is damaged: <why>" as the error (the app's card names the file from it: dev.peanuts.build.Compressed.failure). Always -1
-static int damaged(const char *what, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static int damaged(const char *what, const char *fmt, ...) {
+// "<what> is damaged: <why>" as the error (the app's card names the file from it: dev.peanuts.build.Compressed.failure). Always -1.
+// lenient (Force Build): the same text through nx_err and 0 — the caller keeps the bytes and names the mismatch in its report — except len < 0, a
+// structural failure the build cannot go on past: then -1, as before. v NULL: the non-lenient entry point (no report hook); a lenient check passes its v
+static int damaged2(const Verify *v, int lenient, int len, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static int damaged2(const Verify *v, int lenient, int len, const char *fmt, ...) {
     char why[384]; va_list ap; va_start(ap, fmt); vsnprintf(why, sizeof why, fmt, ap); va_end(ap);
+    const char *what = v ? v->what : "";
     nx_err("%s is damaged: %s", what, why);
-    return -1;
+    if (v && v->note) v->note(v->note_user, what, why);
+    return lenient ? len : -1;
 }
+// a lenient check keeps the mismatch: the same text the error would have been, into the importer's report (force_note), once per block
+static void v_keep(Verify *v, uint64_t b, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void v_keep(Verify *v, uint64_t b, const char *fmt, ...) {
+    if (v->last_bad == b) return;
+    v->last_bad = b;
+    char why[384]; va_list ap; va_start(ap, fmt); vsnprintf(why, sizeof why, fmt, ap); va_end(ap);
+    nx_err("%s is damaged: %s (kept as it is)", v->what, why);
+    if (v->note) v->note(v->note_user, v->what, why);
+}
+
+// The importer's report hook (nximport.c's force_note, through nx_sec_set_note): every lenient check of this import notes its kept mismatches into it.
+// Set once before the import's reads start (the setup is single-threaded; the reads that call the hook run on the writer's threads)
+static void (*nx_sec_note)(void *, const char *, const char *);
+static void *nx_sec_note_user;
+void nx_sec_set_note(void (*note)(void *, const char *, const char *), void *user) { nx_sec_note = note; nx_sec_note_user = user; }
 
 static const uint8_t zeros[4096];
 // SHA-256 of the n bytes at p followed by len - n zeros
@@ -60,7 +82,9 @@ static void block_hash(const uint8_t *p, size_t n, size_t len, uint8_t out[32]) 
     nx_sha256_final(&h, out);
 }
 
-// The blocks of the data level that [off, off + len) touches, each checked once: from buf when the read holds the whole block, else read whole first
+// The blocks of the data level that [off, off + len) touches, each checked once: from buf when the read holds the whole block, else read whole first.
+// lenient (Force Build): a block whose hash does not match is named through nx_err and left unchecked (the reads keep going, the block is not marked);
+// the same bytes are not named twice. A block the check cannot read is still fatal, as before
 static int v_read(NxCheck *k, NxNca *n, int s, uint64_t off, const uint8_t *buf, size_t len) {
     Verify *v = (Verify *)k; uint64_t end = off + len, dend = v->doff + v->dsize;
     if (!len || !v->dsize || end <= v->doff || off >= dend) return 0;   // an empty data level has no blocks to check (and hi - 1 would wrap below)
@@ -73,11 +97,15 @@ static int v_read(NxCheck *k, NxNca *n, int s, uint64_t off, const uint8_t *buf,
         const uint8_t *p = buf + (bo - off);
         if (bo < off || bo + bl > end) {
             if (!tmp && !(tmp = malloc(v->bs))) { nx_err("out of memory"); rc = -1; break; }
-            if (nx_sec_read_unchecked(n, s, bo, tmp, bl)) { char why[256]; snprintf(why, sizeof why, "%s", nximport_last_error()); rc = damaged(v->what, "its %s cannot be read at %#llx (%s)", v->part, (unsigned long long)bo, why); break; }
+            if (nx_sec_read_unchecked(n, s, bo, tmp, bl)) { char why[256]; snprintf(why, sizeof why, "%s", nximport_last_error()); rc = damaged2(v, v->lenient, -1, "its %s cannot be read at %#llx (%s)", v->part, (unsigned long long)bo, why); break; }
             p = tmp;
         }
         uint8_t h[32]; block_hash(p, bl, v->pad ? v->bs : bl, h);
-        if (memcmp(h, v->hash + 32 * b, 32)) { rc = damaged(v->what, "the bytes at %#llx of its %s do not match their checksum", (unsigned long long)bo, v->part); break; }
+        if (memcmp(h, v->hash + 32 * b, 32)) {
+            if (!v->lenient) { rc = damaged2(v, 0, -1, "the bytes at %#llx of its %s do not match their checksum", (unsigned long long)bo, v->part); break; }
+            v_keep(v, b, "the bytes at %#llx of its %s do not match their checksum", (unsigned long long)bo, v->part);
+            continue;   // the block stays unchecked: reading it again names it again, but only once per block
+        }
         atomic_fetch_or_explicit(&v->done[b >> 6], bit, memory_order_relaxed);
     }
     free(tmp); return rc;
@@ -91,32 +119,38 @@ static uint8_t *level_read(NxNca *n, int s, const Verify *v, uint64_t off, uint6
     if (!b) { nx_err("out of memory"); return NULL; }
     if (nx_sec_read_unchecked(n, s, off, b, (size_t)size)) {
         char why[256]; snprintf(why, sizeof why, "%s", nximport_last_error());
-        damaged(v->what, "hash level %d of its %s cannot be read (%s)", level, v->part, why); free(b); return NULL;
+        damaged2(v, v->lenient, -1, "hash level %d of its %s cannot be read (%s)", level, v->part, why); free(b); return NULL;
     }
     return b;
 }
 
-// the first nb blocks of data (size bytes, blocks of bs) against nh hashes; -1 naming the level when one does not match
-static int level_check(const Verify *v, const uint8_t *data, uint64_t size, uint64_t nb, uint32_t bs, int pad, const uint8_t *hash, uint64_t nh, int level) {
-    if (nb > nh) return damaged(v->what, "level %d of its %s has %llu blocks and only %llu checksums", level, v->part, (unsigned long long)nb, (unsigned long long)nh);
+// the first nb blocks of data (size bytes, blocks of bs) against nh hashes; -1 naming the level when one does not match. lenient: 0 and the block named
+static int level_check(Verify *v, const uint8_t *data, uint64_t size, uint64_t nb, uint32_t bs, int pad, const uint8_t *hash, uint64_t nh, int level, int lenient) {
+    if (nb > nh) return damaged2(v, lenient, -1, "level %d of its %s has %llu blocks and only %llu checksums", level, v->part, (unsigned long long)nb, (unsigned long long)nh);
     for (uint64_t b = 0; b < nb; b++) {
         size_t bl = (size_t)(size - b * bs < bs ? size - b * bs : bs); uint8_t h[32];
         block_hash(data + b * bs, bl, pad ? bs : bl, h);
-        if (memcmp(h, hash + 32 * b, 32)) return damaged(v->what, "hash level %d of its %s does not match its checksum", level, v->part);
+        if (memcmp(h, hash + 32 * b, 32)) {
+            if (!lenient) return damaged2(v, 0, -1, "hash level %d of its %s does not match its checksum", level, v->part);
+            v_keep(v, b, "hash level %d of its %s does not match its checksum at block %llu", level, v->part, (unsigned long long)b);
+            return 0;
+        }
     }
     return 0;
 }
 
-int nx_sec_verify(NxNca *n, int s, const char *what) {
+int nx_sec_verify_lenient(NxNca *n, int s, const char *what, int lenient) {
     if (s < 0 || s > 3 || !n->sec[s].present) { nx_err("%s: no section %d", n->id, s); return -1; }
     NxSection *S = &n->sec[s];
     if (S->check) return 0;
     const uint8_t *fh = n->hdr + 0x400 + 0x200 * s; uint8_t h[32];
     Verify *v = calloc(1, sizeof *v); if (!v) { nx_err("out of memory"); return -1; }
+    v->lenient = lenient;
+    v->note = nx_sec_note; v->note_user = nx_sec_note_user;   // the importer's report hook, set by nx_sec_set_note before this (job_nca, lenient only)
     snprintf(v->what, sizeof v->what, "%s", what); v->part = S->fs_type == NX_FS_ROMFS ? "RomFS" : "ExeFS";
     // the fs header is the anchor of everything below it: its master hash, offsets and sizes
     nx_sha256(fh, 0x200, h);
-    if (memcmp(h, n->hdr + 0x280 + 0x20 * s, 32)) { damaged(what, "the header of its %s does not match its checksum", v->part); v_free(&v->k); return -1; }
+    if (memcmp(h, n->hdr + 0x280 + 0x20 * s, 32)) { int rc = damaged2(v, lenient, lenient ? 0 : -1, "the header of its %s does not match its checksum", v->part); v_free(&v->k); return rc; }
     // a sparse base holds only the ranges its update reads (its update's check covers them); a hash type this reader does not know: not checked
     if (S->sparse || (S->hash_type != 2 && S->hash_type != 3)) { v_free(&v->k); return 0; }
     uint64_t size = S->crypt_type == 4 ? (S->bktr ? S->bktr->total : 0) : S->size;   // the section as the hashes see it: a patch's image
@@ -130,8 +164,8 @@ int nx_sec_verify(NxNca *n, int s, const char *what) {
             off[i] = u64(r); sz[i] = u64(r + 8);
             if (order < 4 || order > 24) { v_free(&v->k); return 0; }   // a block size no NCA has: a layout this reader does not know
             bs[i] = 1u << order;
-            if (off[i] > size || sz[i] > size - off[i]) { damaged(what, "level %d of its %s lies outside it", i + 1, v->part); v_free(&v->k); return -1; }
-            if (i < 5 && sz[i] > (256ull << 20)) { damaged(what, "hash level %d of its %s is %llu bytes", i + 1, v->part, (unsigned long long)sz[i]); v_free(&v->k); return -1; }
+            if (off[i] > size || sz[i] > size - off[i]) { int rc = damaged2(v, lenient, -1, "level %d of its %s lies outside it", i + 1, v->part); v_free(&v->k); return rc; }
+            if (i < 5 && sz[i] > (256ull << 20)) { int rc = damaged2(v, lenient, -1, "hash level %d of its %s is %llu bytes", i + 1, v->part, (unsigned long long)sz[i]); v_free(&v->k); return rc; }
         }
         // A hash level can be longer than the level below it needs: a compressed section's levels are sized for its decompressed data, while they hold
         // the hashes of the stored data, which is shorter (Echoes of Wisdom's RomFS: level 5 has 958 blocks, the stored data needs the hashes in its first
@@ -146,27 +180,28 @@ int nx_sec_verify(NxNca *n, int s, const char *what) {
             uint64_t used = (need[i + 1] + bs[i + 1] - 1) / bs[i + 1] * 32;   // the bytes of this level that hold the hashes the next level's used blocks need
             uint64_t nb = ((used < sz[i] ? used : sz[i]) + bs[i] - 1) / bs[i];
             uint8_t *lv = level_read(n, s, v, off[i], sz[i], i + 1);
-            if (!lv || level_check(v, lv, sz[i], nb, bs[i], 1, hash, nh, i + 1)) { free(lv); free(prev); v_free(&v->k); return -1; }
+            if (!lv) { free(prev); v_free(&v->k); return -1; }
+            if (level_check(v, lv, sz[i], nb, bs[i], 1, hash, nh, i + 1, lenient)) { free(lv); free(prev); v_free(&v->k); return -1; }
             free(prev); prev = lv; hash = lv; nh = sz[i] / 32;
         }
         v->doff = off[5]; v->dsize = sz[5]; v->bs = bs[5]; v->pad = 1; v->nblocks = (sz[5] + bs[5] - 1) / bs[5];
-        if (v->nblocks > nh) { damaged(what, "the data of its %s has %llu blocks and only %llu checksums", v->part, (unsigned long long)v->nblocks, (unsigned long long)nh); free(prev); v_free(&v->k); return -1; }
+        if (v->nblocks > nh) { int rc = damaged2(v, lenient, -1, "the data of its %s has %llu blocks and only %llu checksums", v->part, (unsigned long long)v->nblocks, (unsigned long long)nh); free(prev); v_free(&v->k); return rc; }
     } else {
         uint32_t bs = u32(hi + 0x20); uint64_t toff = u64(hi + 0x28), tsz = u64(hi + 0x30), poff = u64(hi + 0x38), psz = u64(hi + 0x40);
         if (u32(hi + 0x24) != 2 || !bs || bs > (16u << 20)) { v_free(&v->k); return 0; }   // a layout this reader does not know: not checked
-        if (toff > size || tsz > size - toff || poff > size || psz > size - poff || tsz > (64ull << 20)) { damaged(what, "the hash table of its %s lies outside it", v->part); v_free(&v->k); return -1; }
+        if (toff > size || tsz > size - toff || poff > size || psz > size - poff || tsz > (64ull << 20)) { int rc = damaged2(v, lenient, -1, "the hash table of its %s lies outside it", v->part); v_free(&v->k); return rc; }
         if (!(prev = level_read(n, s, v, toff, tsz, 1))) { v_free(&v->k); return -1; }
         nx_sha256(prev, (size_t)tsz, h);
-        if (memcmp(h, hi, 32)) { damaged(what, "the hash table of its %s does not match its checksum", v->part); free(prev); v_free(&v->k); return -1; }
+        if (memcmp(h, hi, 32)) { int rc = damaged2(v, lenient, -1, "the hash table of its %s does not match its checksum", v->part); free(prev); v_free(&v->k); return rc; }
         v->doff = poff; v->dsize = psz; v->bs = bs; v->pad = 0; v->nblocks = (psz + bs - 1) / bs;
-        if (v->nblocks > tsz / 32) { damaged(what, "the data of its %s has %llu blocks and only %llu checksums", v->part, (unsigned long long)v->nblocks, (unsigned long long)(tsz / 32)); free(prev); v_free(&v->k); return -1; }
+        if (v->nblocks > tsz / 32) { int rc = damaged2(v, lenient, -1, "the data of its %s has %llu blocks and only %llu checksums", v->part, (unsigned long long)v->nblocks, (unsigned long long)(tsz / 32)); free(prev); v_free(&v->k); return rc; }
     }
     v->hash = prev;
     if (!(v->done = calloc((size_t)((v->nblocks + 63) / 64) + 1, sizeof *v->done))) { nx_err("out of memory"); v_free(&v->k); return -1; }
     v->k.read = v_read; v->k.free = v_free;
     S->check = &v->k;
-    if (getenv("NX_DEBUG")) fprintf(stderr, "nximport: %s: section %d (%s) is checked as it is read: %llu blocks of %u bytes from %#llx\n", what, s, v->part,
-                                    (unsigned long long)v->nblocks, v->bs, (unsigned long long)v->doff);
+    if (getenv("NX_DEBUG")) fprintf(stderr, "nximport: %s: section %d (%s) is checked as it is read: %llu blocks of %u bytes from %#llx%s\n", what, s, v->part,
+                                    (unsigned long long)v->nblocks, v->bs, (unsigned long long)v->doff, lenient ? " (force: a mismatch is kept and named)" : "");
     return 0;
 }
 

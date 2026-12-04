@@ -21,6 +21,18 @@ static uint8_t *slurp(const char *p, size_t *n) {
     if (!b || fread(b, 1, (size_t)m, f) != (size_t)m) { free(b); fclose(f); return NULL; }
     fclose(f); *n = (size_t)m; b[m] = 0; return b;
 }
+// verify_test's helpers, the few this needs: a byte inverted in a dump, and where a title's content NCA lies in it
+static void flip(const char *p, uint64_t at) { size_t n; uint8_t *b = slurp(p, &n); if (!b || at >= n) abort(); b[at] ^= 0xFF; fx_write(p, b, n); free(b); }
+typedef struct Loc { NxContainer c; NxNca n; const NxEntry *e; } Loc;
+static void locate(const char *path, Loc *l) {
+    NxTitle *ts = NULL; int nt = 0; char nm[48];
+    memset(l, 0, sizeof *l);
+    if (nx_container_open(&l->c, path) || nx_container_titles(&l->c, &ts, &nt) || !nt) abort();
+    snprintf(nm, sizeof nm, "%s.nca", ts[0].program[0] ? ts[0].program : ts[0].data);
+    if (!(l->e = nx_container_find(&l->c, nm)) || nx_nca_open(&l->n, &l->c, l->e)) abort();
+    free(ts);
+}
+static void unlocate(Loc *l) { nx_nca_close(&l->n); nx_container_close(&l->c); }
 
 int main(void) {
     char dir[80], keys[120], nup[160], rep[200];
@@ -56,6 +68,23 @@ int main(void) {
     if (r) { char b[16384]; size_t n = fread(b, 1, sizeof b - 1, r); b[n] = 0; fclose(r);
         CHECK(strstr(b, "KEPT DESPITE INTEGRITY MISMATCH"), "the report names what was kept despite a check failing");
         CHECK(strstr(b, "dmg"), "the report names the file"); }
+    // 3 the same pair with a byte flipped in the base's RomFS data (a repack site's file: the bytes changed after the dump, the emulator plays them):
+    // without force the build stops naming the base; with force it builds and names the mismatch
+    FxGame fl; fx_game(&k, dir, "flip", TID + 1, 0, 0, &fl);
+    { Loc l; locate(fl.base, &l); int ro = nx_nca_find_section(&l.n, NX_FS_ROMFS);
+      if (ro < 0) abort();
+      flip(fl.base, l.e->off + l.n.sec[ro].off + FX_HASH + 4096);   // a byte of the RomFS data, past its own hash layers
+      unlocate(&l); }
+    const char *tid3 = "0100bbbb0000b001", *in3[2] = { fl.base, fl.upd };
+    snprintf(nup, sizeof nup, "%s/flip.nup", dir);
+    CHECK(nximport_write_nup(nup, in3, 2, tid3, NULL, NULL) != 0, "without force a flipped-byte dump stops the build");
+    snprintf(nup, sizeof nup, "%s/flip-force.nup", dir);
+    int rc3 = nximport_write_nup_take_force(nup, in3, 2, tid3, NULL, NULL, NULL);
+    CHECK(rc3 == 0, "with force the same dump builds anyway (%s)", rc3 ? nximport_last_error() : "");
+    snprintf(rep, sizeof rep, "%s.force-report.txt", nup);
+    r = fopen(rep, "rb"); CHECK(r, "force leaves a report beside the .nup");
+    if (r) { char b[16384]; size_t n = fread(b, 1, sizeof b - 1, r); b[n] = 0; fclose(r);
+        CHECK(strstr(b, "KEPT DESPITE INTEGRITY MISMATCH"), "the report names what was kept despite a check failing"); }
     printf("%s: %d checks, %d failures\n", fails ? "FAIL" : "ok", checks, fails);
     return fails ? 1 : 0;
 }
