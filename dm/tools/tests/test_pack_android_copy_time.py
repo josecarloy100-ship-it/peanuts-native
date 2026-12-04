@@ -58,6 +58,11 @@ class CopyTime(unittest.TestCase):
         lib = self.root / 'cache' / 'lib' / 'v-test'; lib.mkdir(parents=True)
         (lib / pack_android.VK_LIB).write_bytes(os.urandom(1 << 20))
         pack_android.dmsh_chain.write_stamp(str(lib), 'test', 'x')
+        # PEANUTS: the library was built before this pack, and the kernel's file times are coarse (a millisecond at best): written and copied in the same tick,
+        # the copy's time equals the source's and the second pack takes it for current — the test flipped with the machine's load. A library a minute old is
+        # what a pack really copies, and its copy on a card that refuses times is never of that minute
+        old = time.time() - 60
+        for f in lib.iterdir(): real_utime(str(f), (old, old))
         out = self.root / 'card' / 'pack'
         args = argparse.Namespace(shader_cache=self.root / 'cache' / 'lib', shader_pkg=None, shader_python=None, in_process=False, J=1)
         g = argparse.Namespace(id='test', dir=self.root / 'profile')
