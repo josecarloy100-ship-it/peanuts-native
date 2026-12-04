@@ -44,7 +44,9 @@ class Wiring(unittest.TestCase):
 
     def test_the_build(self):
         svc = read(BUILD / 'BuildService.java')
-        self.assertIn('Importer.writeNup(tmp, inputs, r.titleId, r.take, (step, done, total)', svc)
+        self.assertIn('Importer.writeNupForce(tmp, inputs, r.titleId, r.take, (step, done, total)', svc,
+                      'every build is best-effort (Force Build): an integrity mismatch does not stop it, it is named in the report')
+        self.assertIn('.force-report.txt', svc, 'the force build leaves its diagnostic report beside the .nup it made')
         self.assertIn('Importer.sizes(inputs, r.titleId, r.take)', svc, 'what stays out takes no room')
         self.assertIn('out.lastModified() >= newest && holds(out, r, inputs))', svc, 'a .nup made with another choice is not taken for this one')
         q = read(BUILD / 'BuildQueue.java')

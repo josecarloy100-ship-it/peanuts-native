@@ -106,6 +106,12 @@ else()
     target_link_libraries(take_test PRIVATE Threads::Threads ZLIB::ZLIB ${CMAKE_DL_LIBS})
     target_compile_options(take_test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-misleading-indentation)
     add_test(NAME take_test COMMAND take_test)
+    # Force Build (the app's best-effort import): a dump whose integrity checks fail is kept and named in the sidecar report; without force it stops: no game data
+    add_executable(force_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/force_test.c ${NXIMPORT_SOURCES})
+    target_include_directories(force_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(force_test PRIVATE Threads::Threads ZLIB::ZLIB ${CMAKE_DL_LIBS})
+    target_compile_options(force_test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-misleading-indentation)
+    add_test(NAME force_test COMMAND force_test)
     # keys a prod.keys derives from its master keys (issue #1427): a DLC whose meta NCA is of a key generation the file does not list; no game data
     add_executable(keys_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/keys_test.c ${NXIMPORT_SOURCES})
     target_include_directories(keys_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

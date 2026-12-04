@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,12 +111,26 @@ typedef struct Job {
     NxNode **basefiles; uint32_t nbase;     // the base RomFS's files (for the BKTR shortcut)
     NxNca *base_rom; int base_rom_sec;
     long long total, done; void (*progress)(void *, const char *, long long, long long); void *user; const char *cur_step;
+    int force; FILE *force_report;   // Force Build: an integrity mismatch is kept and noted, not fatal (force_note)
 } Job;
 
 _Atomic int nx_stop;
 void nximport_cancel(int on) { atomic_store(&nx_stop, on ? 1 : 0); }
 
 static const char *leaf_of(const char *p) { const char *s = strrchr(p, '/'), *b = strrchr(p, '\\'); if (b && (!s || b > s)) s = b; return s ? s + 1 : p; }
+
+// Force Build (the app's best-effort import, nximport_write_nup_take_force): an integrity mismatch — a checksum or a size against the record the file
+// itself holds — keeps the bytes as they are and writes the mismatch into the sidecar report, so the build finishes and the app shows everything at the
+// end, even when the game ends up with bugs. Without force the same mismatch stops the build, as before.
+static void force_note(Job *j, const char *fmt, ...) {
+    if (!j || !j->force || !j->force_report) return;
+    va_list ap; va_start(ap, fmt);
+    fputs("KEPT DESPITE INTEGRITY MISMATCH: ", j->force_report);
+    vfprintf(j->force_report, fmt, ap);
+    fputc('\n', j->force_report);
+    fflush(j->force_report);
+    va_end(ap);
+}
 
 // A file of the container hashed whole (an NSZ's small plain NCAs: its meta and control) → 0 when its SHA-256 is want (and, with name, starts as its
 // name says), else -1 with the reason
@@ -174,28 +189,30 @@ static NxNca *job_nca(Job *j, const NxTitle *t, const char *id, const uint8_t sh
     } else {
         if (size && e->size != size) {   // the container's entry is not the NCA the title's CNMT records (a damaged container header): nothing of it is read
             char what[320]; title_what(t, what, sizeof what);
-            nx_err("%s is damaged: %s is %llu bytes, its title's metadata says %llu", what, e->name, (unsigned long long)e->size, (unsigned long long)size);
-            return NULL;
+            if (j->force) force_note(j, "%s: its entry is %llu bytes, its title's metadata says %llu: the bytes are kept as they are", what, (unsigned long long)e->size, (unsigned long long)size);
+            else { nx_err("%s is damaged: %s is %llu bytes, its title's metadata says %llu", what, e->name, (unsigned long long)e->size, (unsigned long long)size); return NULL; }
         }
         if (nx_nca_open(n, c, e)) return NULL;
     }
     // PEANUTS fix (AUDIT #1): nx_nca_open can succeed with key_ok 0 (no titlekey/area key: key_why says why); it still opened the NCA's sections, so they must be closed here too
     if (!n->key_ok) { nx_err("%s in %s: %s", nm, c->path, n->key_why); nx_nca_close(n); nx_ncz_close(z); return NULL; }
-    if (!z && nca_checks(n, t, e)) goto fail;
+    if (!z && nca_checks(n, t, e)) { if (!j->force) goto fail; force_note(j, "%s in %s: its own hash levels do not match its bytes: the bytes are kept as they are", nm, c->path); }
     if (z) {
         uint8_t got[32];
         // its keys are the ones the ticket or prod.keys give (never a key of its own: a compressed file opens only where its uncompressed one would)
-        if (!nx_ncz_keys(z, n->key_raw)) NX_FAIL("%s: the keys inside %s do not match the ones from its ticket and your keys: the file is damaged, or was compressed from another dump", leaf_of(c->path), e->name);
-        { uint64_t hs; memcpy(&hs, n->hdr + 0x208, 8); if (hs != n->size) NX_FAIL("%s: %s rebuilds to %llu bytes, its header says %llu: the file is damaged", leaf_of(c->path), e->name, (unsigned long long)n->size, (unsigned long long)hs); }
+        if (!nx_ncz_keys(z, n->key_raw)) { if (!j->force) NX_FAIL("%s: the keys inside %s do not match the ones from its ticket and your keys: the file is damaged, or was compressed from another dump", leaf_of(c->path), e->name); force_note(j, "%s: the keys inside %s do not match the ones from its ticket and your keys: kept as they are", leaf_of(c->path), e->name); }
+        { uint64_t hs; memcpy(&hs, n->hdr + 0x208, 8); if (hs != n->size) { if (!j->force) NX_FAIL("%s: %s rebuilds to %llu bytes, its header says %llu: the file is damaged", leaf_of(c->path), e->name, (unsigned long long)n->size, (unsigned long long)hs); force_note(j, "%s: %s rebuilds to %llu bytes, its header says %llu: kept as it is", leaf_of(c->path), e->name, (unsigned long long)n->size, (unsigned long long)hs); } }
         // the CNMT is the reference: its meta NCA (plain) against its name, the control NCA against its record, then this one
-        if (t->meta && entry_sha_is(c, t->meta, NULL, 1)) goto fail;
-        if (t->control[0]) { char cn[48]; snprintf(cn, sizeof cn, "%s.nca", t->control); const NxEntry *ce = nx_container_find(c, cn); if (ce && entry_sha_is(c, ce, t->control_sha, 1)) goto fail; }
+        if (t->meta && entry_sha_is(c, t->meta, NULL, 1)) { if (!j->force) goto fail; force_note(j, "%s: its meta NCA does not match its name: kept as they are", leaf_of(c->path)); }
+        if (t->control[0]) { char cn[48]; snprintf(cn, sizeof cn, "%s.nca", t->control); const NxEntry *ce = nx_container_find(c, cn); if (ce && entry_sha_is(c, ce, t->control_sha, 1)) { if (!j->force) goto fail; force_note(j, "%s: its control NCA does not match its record: kept as they are", leaf_of(c->path)); } }
         snprintf(j->prep_step, sizeof j->prep_step, "%s/%s", nx_ncz_solid(z) ? "unpack" : "check", leaf_of(c->path));
         if (j->progress) j->progress(j->user, j->prep_step, j->prep_done, j->prep_total);
         if (nx_ncz_prepare(z, j->tmp, got, prep_tick, j)) goto fail;
         uint8_t want[16];
-        if (nx_hex_prefix(e->name, want) || memcmp(got, want, 16) || memcmp(got, sha, 32))
-            NX_FAIL("%s: %s does not match its checksum: the file is damaged or incomplete. Nothing was changed. Compress the game again from its dump, or build from the uncompressed file.", leaf_of(c->path), e->name);
+        if (nx_hex_prefix(e->name, want) || memcmp(got, want, 16) || memcmp(got, sha, 32)) {
+            if (!j->force) NX_FAIL("%s: %s does not match its checksum: the file is damaged or incomplete. Nothing was changed. Compress the game again from its dump, or build from the uncompressed file.", leaf_of(c->path), e->name);
+            force_note(j, "%s: %s does not match its checksum: the bytes are kept as they are", leaf_of(c->path), e->name);
+        }
     }
     j->ncz[j->nncas] = z; j->nncas++; return n;
 fail:
@@ -611,7 +628,7 @@ static int nximport_write_nup_take_mode(const char *out_nup, const char **inputs
     if (force_build) { snprintf(force_report_path, sizeof force_report_path, "%s.force-report.txt", out_nup ? out_nup : "peanuts"); force_report = fopen(force_report_path, "wb"); if (force_report) fprintf(force_report, "Peanuts Native Force Build report\nMode: best-effort container recovery\nA generated NUP is not proof that the game is playable.\n\n"); }
     if (!(src = calloc((size_t)n_inputs, sizeof *src)) || !(j = calloc(1, sizeof *j))) { nx_err("out of memory"); goto out; }
     for (int i = 0; i < n_inputs; i++) src[i].c.fd = -1;
-    j->progress = progress; j->user = user;
+    j->progress = progress; j->user = user; j->force = force_build; j->force_report = force_report;
     if (progress) progress(user, "probe", 0, 0);
     for (int i = 0; i < n_inputs; i++) {
         if (nx_container_open(&src[i].c, inputs[i])) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED INPUT: %s\nReason: %s\n\n", inputs[i], nximport_last_error()); continue; }
