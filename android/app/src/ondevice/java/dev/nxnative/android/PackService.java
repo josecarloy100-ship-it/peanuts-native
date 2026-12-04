@@ -682,15 +682,28 @@ public final class PackService extends Service {
                 if (!joining) {   // PEANUTS
                 j.stepState(s, "running");
                 int starts = j.start(s);
-                save(j, true);
                 if (starts > MAX_STARTS) {   // PEANUTS: repeated sticky restarts inside this step
-                    stepLog(j, "stopping: the step was ended by Android " + (starts - 1) + " times before it finished; " + readings());
-                    j.ended(s);
-                    j.stepState(s, "pending");
-                    j.fail(PrepareText.killed(Job.STEP_TEXT[i], starts - 1));   // PEANUTS: a restart alone cannot diagnose low memory
-                    save(j, true);
-                    break;
+                    // PEANUTS: a step whose progress count went on since its previous start is not going in circles: the split's per-job store keeps what it
+                    // finished, so a round of restarts that kept more results gets the strikes counted from here (ONE PIECE ODYSSEY Deluxe's split was ended
+                    // three times at the same point and stopped, when every Retry went on and finished it). One that kept none stops, as below.
+                    long done = j.stepDone(s);
+                    if (done > j.stepDoneAt(s)) {
+                        stepLog(j, "the step was ended by Android " + (starts - 1) + " times, but its progress went on from " + j.stepDoneAt(s) + " to " + done
+                                + "; going on from where it stopped");
+                        j.setStepDoneAt(s, done);
+                        j.keptProgress(s);
+                    } else {
+                        stepLog(j, "stopping: the step was ended by Android " + (starts - 1) + " times before it finished; " + readings());
+                        j.ended(s);
+                        j.stepState(s, "pending");
+                        j.fail(PrepareText.killed(Job.STEP_TEXT[i], starts - 1));   // PEANUTS: a restart alone cannot diagnose low memory
+                        save(j, true);
+                        break;
+                    }
+                } else {
+                    j.setStepDoneAt(s, j.stepDone(s));   // PEANUTS: the count this start begins from, for the check above
                 }
+                save(j, true);
                 }   // PEANUTS: !joining
                 failure = null;
                 String fail = joining ? joinBeside(j) : step(j, i);   // PEANUTS: joinBeside
@@ -1617,8 +1630,8 @@ public final class PackService extends Service {
         for (String w : skipped) if (w.contains("MemoryError")) { mem = w; break; }
         String log = "Log: " + new File(new File(j.dir(), "logs"), "split.log");
         if (mem != null) {
-            failure = new PrepareText.Failure("The phone ran out of memory while finding the shaders. Close other apps, then tap Retry.", "Left out: " + mem + "\n" + log, PrepareText.FIX_RETRY);
-            return "the phone ran out of memory while finding the shaders in " + mem.replaceFirst(":.*", "") + " (its shaders were left out). Close other apps, then Retry";
+            failure = new PrepareText.Failure("The phone ran out of memory while finding the shaders. Retry reads the files it could not again, and work already done is kept.", "Left out: " + mem + "\n" + log, PrepareText.FIX_RETRY);   // PEANUTS: the split's own memory is the cause, not other apps; Retry re-reads the left-out files
+            return "the phone ran out of memory while finding the shaders in " + mem.replaceFirst(":.*", "") + " (its shaders were left out). Tap Retry to read them again.";
         }
         // PEANUTS: the rewrite beside the split failed (rewrite_wait.py): the game's own decoder had no modules, so every compressed file went. Before the decoder's
         // branch, whose words its line would match ("own decoder"): neither the dump's fault nor a format the app cannot unpack

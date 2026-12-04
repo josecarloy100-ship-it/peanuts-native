@@ -419,6 +419,16 @@ final class Job {
     /** The step ended in this process (done, failed, paused): its unfinished starts are forgotten. All steps' when the user starts the job again (Retry, Resume) */
     synchronized void ended(String s) { try { step0(s).put("starts", 0); } catch (JSONException e) { throw new IllegalStateException(e); } }
 
+    /** PEANUTS: the step's progress count as job.json last saved it (the tool's "progress: &lt;done&gt;/&lt;total&gt;" lines, stepProgress) */
+    synchronized long stepDone(String s) { try { return step0(s).optLong("done", 0); } catch (JSONException e) { throw new IllegalStateException(e); } }
+    /** PEANUTS: the progress count this step's last start began from ("done_at_start"), and setting it; a step whose count went on between Android's restarts is
+     *  making progress, so PackService checks this before abandoning a step it keeps ending (ONE PIECE ODYSSEY Deluxe's split: three kills at the same point, and
+     *  the per-job store meant every Retry went on and finished it) */
+    synchronized long stepDoneAt(String s) { try { return step0(s).optLong("done_at_start", 0); } catch (JSONException e) { throw new IllegalStateException(e); } }
+    synchronized void setStepDoneAt(String s, long n) { try { step0(s).put("done_at_start", n); } catch (JSONException e) { throw new IllegalStateException(e); } }
+    /** PEANUTS: the step's strikes counted from the start that kept progress: the next restarts get the limit again */
+    synchronized void keptProgress(String s) { try { step0(s).put("starts", 1); } catch (JSONException e) { throw new IllegalStateException(e); } }
+
     /** PEANUTS: how many times Android ended this job's process (the job was still "running" when the service started: a sticky restart, or Resume after a kill). Kept
      *  across the user's Retry, unlike a step's "starts": BuildMemory halves the build's workers for each */
     synchronized int memLevel() { return o.optInt("mem_level", 0); }

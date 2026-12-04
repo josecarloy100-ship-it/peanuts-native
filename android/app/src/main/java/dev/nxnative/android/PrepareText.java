@@ -117,7 +117,7 @@ public final class PrepareText {   // PEANUTS: Home and Prepare use the same fai
                     + ". Copy or dump the game again, then import it again.", detail, FIX_NONE, CAUSE_DAMAGED, 0, 0));
         // PEANUTS end
         if (red.contains("MemoryError") || red.contains("out of memory") || code == 137)
-            return coded(ID_MEMORY, step, code, red, new Failure(what + " The phone ran out of memory. Close other apps, then tap Retry.", detail, FIX_RETRY));
+            return coded(ID_MEMORY, step, code, red, new Failure(what + " The phone ran out of memory. Retry continues from where it stopped, so work already done is kept.", detail, FIX_RETRY));   // PEANUTS: the scan's own memory is the cause, not other apps (ONE PIECE ODYSSEY Deluxe's 36k-shader UE split); say what Retry does now
         if (red.contains("No space left") || red.contains("ENOSPC"))
             return coded(ID_SPACE, step, code, red, new Failure(what + " The storage is full. Free some space, then tap Retry.", detail, FIX_RETRY));
         if (red.contains("did not build: no library written"))
@@ -125,7 +125,7 @@ public final class PrepareText {   // PEANUTS: Home and Prepare use the same fai
         if (red.contains("are not in the package"))
             return coded(ID_SHADERS_ABSENT, step, code, red, new Failure(what + " The game files do not have the shaders this app expects for this game version. If you dumped the game again, tap Retry.", detail, FIX_RETRY));
         if (red.contains("Killed") || code == -9)
-            return coded(ID_KILLED, step, code, red, new Failure(what + " Android closed it. Close other apps, then tap Retry.", detail, FIX_RETRY));
+            return coded(ID_KILLED, step, code, red, new Failure(what + " Android closed it. Retry continues from where it stopped, so work already done is kept.", detail, FIX_RETRY));   // PEANUTS: no "close other apps" (the test forbids claiming a cause); the split resumes, so Retry keeps its work
         // An uncaught Python exception: a profile without a key and the tool's own logic stop the same way at every Retry (the Hades build of 0.1.10 was tried
         // nine times), so they offer none (FIX_UPDATE: another app version may mend it); a file that could not be read may read at the next try
         Matcher key = PROFILE_KEY.matcher(red);
@@ -172,9 +172,9 @@ public final class PrepareText {   // PEANUTS: Home and Prepare use the same fai
 
     /** PEANUTS: repeated service restarts can follow a crash, memory pressure, or an unreported exit. */
     static Failure killed(String step, int times) {
-        Failure f = new Failure("Android closed the build " + times + " times while " + lower(step) + ". Close other apps, then tap Retry.",
+        Failure f = new Failure("Android closed the build " + times + " times while " + lower(step) + ". Retry continues from where it stopped, so work already done is kept.",
                 ID_KILLED_AGAIN + ": " + step + ", ended by Android " + times + " times\n"
-                + "If Android reported low memory, close other apps before retrying. If it stops again, share the build log with a bug report.", FIX_RETRY);
+                + "If it stops again, share the build log with a bug report.", FIX_RETRY);   // PEANUTS: the split now keeps its per-job results, so each Retry finishes more; no "close other apps" (the tests forbid the claim, and ONE PIECE ODYSSEY Deluxe showed it was the build's own memory)
         f.id = ID_KILLED_AGAIN;
         return f;
     }
