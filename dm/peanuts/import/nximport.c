@@ -601,17 +601,22 @@ int nximport_write_nup(const char *out_nup, const char **inputs, int n_inputs, c
     return nximport_write_nup_take(out_nup, inputs, n_inputs, base_title_id, NULL, progress, user);
 }
 
-int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
+static int nximport_write_nup_take_mode(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take, int force_build,
                        void (*progress)(void *user, const char *step, long long done, long long total), void *user) {
     Src *src = NULL; Job *j = NULL; int rc = -1; uint64_t base_tid;
+    char force_report_path[1400] = {0}; FILE *force_report = NULL;
     if (!nx_keys.loaded) { nx_err("keys not loaded (nximport_keys)"); return -1; }
     if (parse_tid(base_title_id, &base_tid)) { nx_err("bad base title id %s", base_title_id ? base_title_id : "(null)"); return -1; }
     if (n_inputs < 1 || !inputs) { nx_err("no inputs"); return -1; }
+    if (force_build) { snprintf(force_report_path, sizeof force_report_path, "%s.force-report.txt", out_nup ? out_nup : "peanuts"); force_report = fopen(force_report_path, "wb"); if (force_report) fprintf(force_report, "Peanuts Native Force Build report\nMode: best-effort container recovery\nA generated NUP is not proof that the game is playable.\n\n"); }
     if (!(src = calloc((size_t)n_inputs, sizeof *src)) || !(j = calloc(1, sizeof *j))) { nx_err("out of memory"); goto out; }
     for (int i = 0; i < n_inputs; i++) src[i].c.fd = -1;
     j->progress = progress; j->user = user;
     if (progress) progress(user, "probe", 0, 0);
-    for (int i = 0; i < n_inputs; i++) { if (nx_container_open(&src[i].c, inputs[i])) goto out; if (nx_container_titles(&src[i].c, &src[i].ts, &src[i].n)) goto out; }
+    for (int i = 0; i < n_inputs; i++) {
+        if (nx_container_open(&src[i].c, inputs[i])) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED INPUT: %s\nReason: %s\n\n", inputs[i], nximport_last_error()); continue; }
+        if (nx_container_titles(&src[i].c, &src[i].ts, &src[i].n)) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED CONTENT TABLE: %s\nReason: %s\n\n", inputs[i], nximport_last_error()); free(src[i].ts); src[i].ts = NULL; src[i].n = 0; nx_container_close(&src[i].c); src[i].c.fd = -1; }
+    }
     for (int i = 0; i < n_inputs; i++) j->cap += src[i].n;
     if (j->cap < 1) j->cap = 1;
     if (!(j->pk = calloc((size_t)j->cap, sizeof *j->pk)) || !(j->ncas = calloc((size_t)j->cap, sizeof *j->ncas)) || !(j->ncz = calloc((size_t)j->cap, sizeof *j->ncz)))
@@ -626,19 +631,24 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
       else snprintf(j->tmp, sizeof j->tmp, "%.*s.%s.unpack", sl ? (int)(sl - out_nup + 1) : 0, out_nup, sl ? sl + 1 : out_nup); }
     { uint64_t sum = 0; uint32_t *vers = calloc((size_t)j->cap, sizeof *vers); uint64_t *aoc = calloc((size_t)j->cap, sizeof *aoc); int nv = 0, na = 0, bad = !vers || !aoc;
       if (bad) nx_err("out of memory");
-      if (!bad && base && job_ncz_bytes(base, base->program, &sum)) bad = 1;
+      if (!bad && base && job_ncz_bytes(base, base->program, &sum)) { if (force_build) { if (force_report) fprintf(force_report, "UNAVAILABLE BASE NCZ: %s\nReason: %s\n\n", leaf_of(base->c->path), nximport_last_error()); } else bad = 1; }
       for (int pass = 0; pass < 2 && !bad; pass++) for (int i = 0; i < n_inputs && !bad; i++) for (int k = 0; k < src[i].n && !bad; k++) {
           const NxTitle *t = &src[i].ts[k]; int dup = 0;
           if (t->app_id != base_tid || t->kind != (pass ? 2 : 1) || !taken(take, t)) continue;
-          if (t->kind == 1) { for (int q = 0; q < nv; q++) dup |= vers[q] == t->version; if (dup || nv == j->cap) continue; vers[nv++] = t->version; if (job_ncz_bytes(t, t->program, &sum)) bad = 1; }
-          else { for (int q = 0; q < na; q++) dup |= aoc[q] == t->title_id; if (dup || na == j->cap) continue; aoc[na++] = t->title_id; if (job_ncz_bytes(t, t->data, &sum)) bad = 1; }
+          if (t->kind == 1) { for (int q = 0; q < nv; q++) dup |= vers[q] == t->version; if (dup || nv == j->cap) continue; vers[nv++] = t->version; if (job_ncz_bytes(t, t->program, &sum)) { if (force_build) { if (force_report) fprintf(force_report, "UNAVAILABLE UPDATE NCZ v%u: %s\nReason: %s\n\n", t->version, leaf_of(t->c->path), nximport_last_error()); } else bad = 1; } }
+          else { for (int q = 0; q < na; q++) dup |= aoc[q] == t->title_id; if (dup || na == j->cap) continue; aoc[na++] = t->title_id; if (job_ncz_bytes(t, t->data, &sum)) { if (force_build) { if (force_report) fprintf(force_report, "UNAVAILABLE DLC NCZ %016llx: %s\nReason: %s\n\n", (unsigned long long)t->title_id, leaf_of(t->c->path), nximport_last_error()); } else bad = 1; } }
       }
       free(vers); free(aoc);
       if (bad) goto out;
       j->prep_total = (long long)sum; }
+    if (base && !base->program[0]) {
+        if (!force_build) NX_FAIL("the base %s has no program NCA", base_title_id);
+        if (force_report) fprintf(force_report, "SKIPPED BASE: %s has no program NCA\n\n", leaf_of(base->c->path));
+        base = NULL;
+    }
     if (base) {
-        if (!base->program[0]) NX_FAIL("the base %s has no program NCA", base_title_id);
-        if (!(base_prog = job_nca(j, base, base->program, base->program_sha, base->program_size))) goto out;
+        if (!(base_prog = job_nca(j, base, base->program, base->program_sha, base->program_size))) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED BASE: %s\nReason: %s\n\n", leaf_of(base->c->path), nximport_last_error()); base = NULL; }
+        if (base_prog) {
         int ex = nx_nca_find_section(base_prog, NX_FS_PFS0); base_rom = nx_nca_find_section(base_prog, NX_FS_ROMFS);
         NxNode *exefs = ex >= 0 ? nx_pfs0_tree(base_prog, ex) : NULL; if (ex >= 0 && !exefs) goto out;
         // PEANUTS: a sparse base RomFS (Castlevania: Belmont's Curse) holds only the ranges its update reads from it, its own header included only in the update: it is the
@@ -647,6 +657,7 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
         NxNode *romfs = rom_tree ? nx_romfs_tree(base_prog, base_rom) : NULL; if (rom_tree && !romfs) { nx_node_free(exefs); goto out; }
         if (add_pkg(j, base, 0, base->title_id, base->version, exefs, romfs)) goto out;
         j->base_rom = base_prog; j->base_rom_sec = base_rom;
+        }
     }
 
     for (int pass = 0; pass < 2; pass++) for (int i = 0; i < n_inputs; i++) for (int k = 0; k < src[i].n; k++) {
@@ -654,33 +665,31 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
         if (t->app_id != base_tid || t->kind != (pass ? 2 : 1) || !taken(take, t)) continue;
         if (t->kind == 1) {
             int dup = 0; for (int p = 0; p < j->npk; p++) if (j->pk[p].kind == 1 && j->pk[p].ver == t->version) dup = 1; if (dup) continue;
-            if (!t->program[0]) NX_FAIL("update %016llx v%u has no program NCA", (unsigned long long)t->title_id, t->version);
-            NxNca *pn = job_nca(j, t, t->program, t->program_sha, t->program_size); if (!pn) goto out;
+            if (!t->program[0]) { if (!force_build) NX_FAIL("update %016llx v%u has no program NCA", (unsigned long long)t->title_id, t->version); if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: %s has no program NCA\n\n", t->version, leaf_of(t->c->path)); continue; }
+            NxNca *pn = job_nca(j, t, t->program, t->program_sha, t->program_size); if (!pn) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: %s\nReason: %s\n\n", t->version, leaf_of(t->c->path), nximport_last_error()); continue; }
             int ex = nx_nca_find_section(pn, NX_FS_PFS0), ro = nx_nca_find_section(pn, NX_FS_ROMFS);
             if (ro >= 0 && pn->sec[ro].crypt_type == 4) {
-                if (!base_prog) NX_FAIL("the update v%u patches the base game's RomFS: the base %s must be among the inputs", t->version, base_title_id);
+                if (!base_prog) { if (!force_build) NX_FAIL("the update v%u patches the base game's RomFS: the base %s must be among the inputs", t->version, base_title_id); if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: requires the missing base RomFS\n\n", t->version); continue; }
                 // PEANUTS: a base whose program NCA has no RomFS section (Batman: Arkham Knight's 7 MB base, only ExeFS and a logo) gives the patch no base: its
                 // relocations must then all point into the update's own data. One that points into the base is refused here, before the check below would
                 // read it and call the update damaged
-                if (nx_nca_set_base(pn, ro, base_rom >= 0 ? base_prog : NULL, base_rom)) goto out;
-                if (base_rom < 0) { const NxBktr *b = pn->sec[ro].bktr;   // PEANUTS
-                    for (uint32_t r = 0; r < b->nr; r++) if (!b->r[r].patch && b->r[r].end > b->r[r].virt)
-                        NX_FAIL("the update v%u reads parts of the base game's RomFS, and the base %s has no RomFS: the base is not the one this update was made for", t->version, base_title_id); }
+                if (nx_nca_set_base(pn, ro, base_rom >= 0 ? base_prog : NULL, base_rom)) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: cannot attach its BKTR base\nReason: %s\n\n", t->version, nximport_last_error()); continue; }
+                if (base_rom < 0) { const NxBktr *b = pn->sec[ro].bktr; int needs_base = 0; for (uint32_t r = 0; r < b->nr; r++) if (!b->r[r].patch && b->r[r].end > b->r[r].virt) needs_base = 1; if (needs_base) { if (!force_build) NX_FAIL("the update v%u reads parts of the base game's RomFS, and the base %s has no RomFS: the base is not the one this update was made for", t->version, base_title_id); if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: BKTR requires a base RomFS that is absent\n\n", t->version); continue; } }
                 // the patched image against the update's own hash levels (an NCZ was checked whole already): what the update carries and what it maps from the
                 // base, as the writer reads it. The base's bytes are checked against the base's levels on the way (bktr_read), so each file is named for its own
                 // PEANUTS: over a base with no RomFS every byte it checks is the update's own
-                if (!j->ncz[j->nncas - 1]) { char what[320]; title_what(t, what, sizeof what); if (nx_sec_verify(pn, ro, what)) goto out; }
+                if (!j->ncz[j->nncas - 1]) { char what[320]; title_what(t, what, sizeof what); if (nx_sec_verify(pn, ro, what)) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: BKTR content verification failed\nReason: %s\n\n", t->version, nximport_last_error()); continue; } }
             }
-            NxNode *exefs = ex >= 0 ? nx_pfs0_tree(pn, ex) : NULL; if (ex >= 0 && !exefs) goto out;
-            NxNode *romfs = ro >= 0 ? nx_romfs_tree(pn, ro) : NULL; if (ro >= 0 && !romfs) { nx_node_free(exefs); goto out; }
+            NxNode *exefs = ex >= 0 ? nx_pfs0_tree(pn, ex) : NULL; if (ex >= 0 && !exefs) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: cannot read ExeFS\nReason: %s\n\n", t->version, nximport_last_error()); continue; }
+            NxNode *romfs = ro >= 0 ? nx_romfs_tree(pn, ro) : NULL; if (ro >= 0 && !romfs) { nx_node_free(exefs); if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED UPDATE v%u: cannot read RomFS\nReason: %s\n\n", t->version, nximport_last_error()); continue; }
             if (add_pkg(j, t, 1, t->title_id, t->version, exefs, romfs)) goto out;
             j->pk[j->npk - 1].flags = base ? 0 : 1;
         } else {
             int dup = 0; for (int p = 0; p < j->npk; p++) if (j->pk[p].kind == 2 && j->pk[p].tid == t->title_id) dup = 1; if (dup) continue;
-            if (!t->data[0]) NX_FAIL("add-on %016llx has no data NCA", (unsigned long long)t->title_id);
-            NxNca *dn = job_nca(j, t, t->data, t->data_sha, t->data_size); if (!dn) goto out;
-            int ro = nx_nca_find_section(dn, NX_FS_ROMFS); if (ro < 0) NX_FAIL("add-on %016llx has no RomFS", (unsigned long long)t->title_id);
-            NxNode *romfs = nx_romfs_tree(dn, ro); if (!romfs) goto out;
+            if (!t->data[0]) { if (!force_build) NX_FAIL("add-on %016llx has no data NCA", (unsigned long long)t->title_id); if (force_report) fprintf(force_report, "SKIPPED DLC %016llx: no data NCA\n\n", (unsigned long long)t->title_id); continue; }
+            NxNca *dn = job_nca(j, t, t->data, t->data_sha, t->data_size); if (!dn) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED DLC %016llx: %s\nReason: %s\n\n", (unsigned long long)t->title_id, leaf_of(t->c->path), nximport_last_error()); continue; }
+            int ro = nx_nca_find_section(dn, NX_FS_ROMFS); if (ro < 0) { if (!force_build) NX_FAIL("add-on %016llx has no RomFS", (unsigned long long)t->title_id); if (force_report) fprintf(force_report, "SKIPPED DLC %016llx: no RomFS section\n\n", (unsigned long long)t->title_id); continue; }
+            NxNode *romfs = nx_romfs_tree(dn, ro); if (!romfs) { if (!force_build) goto out; if (force_report) fprintf(force_report, "SKIPPED DLC %016llx: cannot read RomFS\nReason: %s\n\n", (unsigned long long)t->title_id, nximport_last_error()); continue; }
             if (add_pkg(j, t, 2, t->title_id, t->version, NULL, romfs)) goto out;
         }
     }
@@ -724,9 +733,20 @@ fail:
         free(j->dirs); free(j->files); free(j->pool); free(j->idx); free(j->shamap); free(j->basefiles); free(j);
     }
     if (src) { for (int i = 0; i < n_inputs; i++) { free(src[i].ts); nx_container_close(&src[i].c); } free(src); }
+    if (force_report) { if (rc == 0) fprintf(force_report, "\nRESULT: NUP written. Review skipped-input and skipped-component entries above; runtime compatibility is not guaranteed.\n"); else fprintf(force_report, "\nRESULT: build failed; no usable NUP was produced.\n"); fclose(force_report); }
     nx_ncz_thread_done();
     atomic_store(&nx_stop, 0);   // a Stop ends this import only
     return rc;
+}
+
+int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
+                       void (*progress)(void *user, const char *step, long long done, long long total), void *user) {
+    return nximport_write_nup_take_mode(out_nup, inputs, n_inputs, base_title_id, take, 0, progress, user);
+}
+
+int nximport_write_nup_take_force(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
+                       void (*progress)(void *user, const char *step, long long done, long long total), void *user) {
+    return nximport_write_nup_take_mode(out_nup, inputs, n_inputs, base_title_id, take, 1, progress, user);
 }
 
 // ---------------------------------------------------------------- firmware fonts

@@ -4,6 +4,12 @@
 name: build-apk
 
 on:
+  push:
+    branches:
+      - fix/robust-xci-nsp-import-force-build
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       games:
@@ -55,7 +61,7 @@ jobs:
           chmod +x gradlew
           set -o pipefail
           ./gradlew --no-daemon --stacktrace \
-            -PnxApp=peanuts -PnxAppId="${{ inputs.app_id }}" -PnxGames="${{ inputs.games }}" -PnxHostOpt="${{ inputs.host_opt }}" \
+            -PnxApp=peanuts -PnxAppId="${{ inputs.app_id || 'perf' }}" -PnxGames="${{ inputs.games || '0100000000010000' }}" -PnxHostOpt="${{ inputs.host_opt || 'fast' }}" \
             -PnxPackStage="$RUNNER_TEMP/stagework/stage" apk 2>&1 | tee "$RUNNER_TEMP/gradle.log"   # PEANUTS: the log is kept for the failure step below
 
       # PEANUTS: when the build fails, the lines that say why become annotations of the run, which the API shows without downloading the log
@@ -69,7 +75,16 @@ jobs:
           tail -n 25 "$f" | cut -c1-300 | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}' > "$RUNNER_TEMP/tail.txt"
           echo "::error title=Gradle log tail::$(cat "$RUNNER_TEMP/tail.txt")"
 
+      - name: Upload pull-request APK
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-native-force-build-apk
+          path: android/app/out/*.apk
+          if-no-files-found: error
+
       - name: Publish the APK as a release asset
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
