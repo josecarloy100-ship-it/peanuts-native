@@ -10,7 +10,20 @@
 #                a boot stub's main), collected into <work>/android-nro/ and rewritten like the modules; the host maps what nro.tsv lists (loader.c preload_nros). Not in pack.tsv's
 #                modules row: the launcher checks those against the dump's own files, and an NRO is not one
 #   build_src.sha256, rewrite_<module>.log
+#   build_src.sha256, rewrite_<module>.log
+#   checksums.tsv  every file above, one line each: relpath, sha256, size — what Prepare wrote, so the launcher tells a pack that changed after Prepare (a truncated
+#                copy, a bad write, bit rot) before the game runs instead of mid-play (PackIntegrity.java at a start; write_checksums here, refresh_manifest when
+#                --code-only updated the pack in place). A pack from before this has no manifest and is not checked
 #   scene_res/<preset>/<RomFS path>, scene_res.tsv   for a profile with scene_scale_palette rows: the game's dynamic resolution palette rewritten, one RomFS overlay folder per
+#                scene_scale row and per res_preset row with a floor or fixed scene (dm/tools/scene_res.py), which the launcher's Resolution passes as DM_ROMFS_OVERLAY; made from the dump's own RomFS
+#   cheats/<build>.txt   the profile's Atmosphère-format cheat files (game.tsv cheats rows; place_cheats), for the launcher's Game settings › Cheats; not in the rewrite key
+# The RomFS is not in the pack (the app gives the host <game folder>/<romfs> as DM_ROMFS) and neither is anything else of the dump but the rewritten code.
+# The game may be a NUP file instead of a folder (android/NUP.md): its packages are read in place (pack_dump.scan, dm/tools/nup.py), the modules and the RomFS are
+# named `<name>.nup:update/<version>/...` (or `:base/...`), the DLC `<name>.nup:addon/<title ID>/romfs`, and pack.tsv's paths are relative to the folder holding the file.
+# Writes <game folder>/../<title ID>-work/android-pack/ unless --out names another folder. A repeat run keeps modules whose inputs are unchanged.
+# Needs Python with Capstone 5 and lz4 (pyproject.toml, dependency group android-pack). Packs are for the user's own phone: never commit or share one.
+# The shader library: <work>/android-shaders/lib/v-<V>/ is reused when its inputs.tsv names this game and its profile's current inputs (a full build writes it last);
+# otherwise it is buil#   scene_res/<preset>/<RomFS path>, scene_res.tsv   for a profile with scene_scale_palette rows: the game's dynamic resolution palette rewritten, one RomFS overlay folder per
 #                scene_scale row and per res_preset row with a floor or fixed scene (dm/tools/scene_res.py), which the launcher's Resolution passes as DM_ROMFS_OVERLAY; made from the dump's own RomFS
 #   cheats/<build>.txt   the profile's Atmosphère-format cheat files (game.tsv cheats rows; place_cheats), for the launcher's Game settings › Cheats; not in the rewrite key
 # The RomFS is not in the pack (the app gives the host <game folder>/<romfs> as DM_ROMFS) and neither is anything else of the dump but the rewritten code.
@@ -30,7 +43,7 @@
 # unfinished: the launcher refuses it, the next run rewrites it). Libraries of other versions in the pack's shaders/ are kept.
 # --code-only rewrites the modules and stops (pack.tsv, game.tsv and the shaders untouched); --keep-code packs without rewriting (the phone's two steps).
 # Usage: pack_android.py <game folder | .nup file> [--version N] [--out DIR] [-j N] [--shader-cache DIR] [--shader-pkg DIR] [--shader-python PY] [-J N] [--no-shaders] [--code-only | --keep-code] [--in-process]   (exit 1 on error)
-import argparse, hashlib, os, runpy, shutil, signal, struct, subprocess, sys, tempfile, time   # PEANUTS: struct (cross_module), tempfile (shader selection)
+import argparse, errno, hashlib, os, runpy, shutil, signal, struct, subprocess, sys, tempfile, time   # PEANUTS: struct (cross_module), tempfile (shader selection); PEANUTS(upstream-candidate): errno (copy_time, #495)
 from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts')); sys.path.insert(0, str(REPO / 'dm/games'))
@@ -53,6 +66,36 @@ def write_lf(path, text):   # a text file with '\n' line ends in UTF-8 on every 
     with open(path, 'w', encoding='utf-8', newline='\n') as f: f.write(text)
 
 
+# PEANUTS: direct Vulkan titles supply shader modules themselves, not an NVN library.
+def verified_guest_bank(g, out, main_id):
+    vk = g.values('guest_vulkan')   # PEANUTS: SPIR-V from RomFS files (Hades): the main build alone identifies the guest Vulkan build
+    if vk:
+        if len(vk) != 1 or len(vk[0]) != 1 or vk[0][0] != main_id:
+            raise Error('guest_vulkan does not identify the rewritten main build')
+        print(f'guest Vulkan: main build {main_id} draws with its own SPIR-V (RomFS), no NVN shader library')
+        return True
+    rows = g.values('guest_spirv')
+    if not rows: return False
+    if len(rows) != 1 or len(rows[0]) != 4 or rows[0][0] != main_id:
+        raise Error('guest_spirv does not identify the rewritten main build')
+    _, offset, length, want = rows[0]
+    try: at, size = int(offset, 16), int(length, 16)
+    except ValueError: raise Error('guest_spirv offset and length must be hexadecimal') from None
+    main = out / 'main.patched.bin'
+    if at < 0 or size <= 0 or at + size > main.stat().st_size: raise Error('guest_spirv bank is outside the rewritten main')
+    with main.open('rb') as f:
+        f.seek(at)
+        digest = hashlib.sha256()
+        while size:
+            chunk = f.read(min(size, 1 << 16))
+            if not chunk: raise Error('short read in guest_spirv bank')
+            digest.update(chunk)
+            size -= len(chunk)
+    if digest.hexdigest() != want: raise Error('guest_spirv bank differs from the registered build')
+    print(f'guest Vulkan: verified embedded SPIR-V bank in main (SHA-256 {want})')
+    return True
+
+
 _stage_at = [0.0]
 
 
@@ -65,15 +108,30 @@ def stage(text, every=0.0):
     print(f'stage: {text}', flush=True)
 
 
+# PEANUTS(upstream-candidate) begin: copy_time, a copy's modification time without copystat, kept where the storage refuses it (#495)
+def copy_time(src, dst):
+    """dst takes src's modification time, by which a later pack sees that its copy is current (pack_shaders: the same size and time). Only the time: the
+    permission bits and flags shutil.copystat would also copy mean nothing on shared storage. A microSD card or a USB drive on Android refuses to set a file's
+    time (EPERM from os.utime, even for the app that wrote the file), which stopped the pack at its last step after the whole build (#495): there the copy is
+    kept without it, and the next pack copies the file again"""
+    st = os.stat(src)
+    try: os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except OSError as e:
+        if e.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.ENOSYS): raise
+        print(f'{dst}: this storage does not keep a copied file\'s time ({errno.errorcode.get(e.errno, e.errno)}); a later pack copies it again', flush=True)
+# PEANUTS(upstream-candidate) end
+
+
 def copy_counted(src, dst, what):
-    """shutil.copy2 in 8 MiB pieces with 'stage: <what>: <n> of <m> MB' at most twice a second: the shader library (700 MB for Ocarina of Time) to shared storage"""
+    """A copy in 8 MiB pieces with 'stage: <what>: <n> of <m> MB' at most twice a second, and src's time where the storage keeps it (copy_time): the shader
+    library (700 MB for Ocarina of Time) to shared storage"""   # PEANUTS(upstream-candidate): src's time by copy_time (#495)
     total = os.path.getsize(src); done = 0
     stage(f'{what}: 0 of {total >> 20:,} MB')
     with open(src, 'rb') as i, open(dst, 'wb') as o:
         while b := i.read(8 << 20):
             o.write(b); done += len(b)
             stage(f'{what}: {done >> 20:,} of {total >> 20:,} MB', 0.5)
-    shutil.copystat(src, dst)
+    copy_time(src, dst)   # PEANUTS(upstream-candidate): not shutil.copystat, which stops on a microSD card (#495)
 
 
 def child_env(**kw):
@@ -91,8 +149,8 @@ def child_env(**kw):
 # already in the environment wins (as the phone's ondevice/env.txt does). The phone's worker settings (DM_SPLIT_WORKER, DMSH_VK_WORKER) are left out: they stand in
 # for the process pools a computer's Python already has
 def peanuts_env(step):
-    """step 'split': DM_SPLIT_DIRECT=1 (the targeted split reads a file's recorded containers only); 'shaders': DMSH_VK_ZSTD_LEVEL=6 (the phone's level)"""
-    kw = dict(DM_SPLIT_DIRECT='1') if step == 'split' else dict(DMSH_VK_ZSTD_LEVEL='6')
+    """step 'split': DM_SPLIT_DIRECT=1 (the targeted split reads a file's recorded containers only); 'shaders': DMSH_VK_ZSTD_LEVEL=3 (the phone's level)"""
+    kw = dict(DM_SPLIT_DIRECT='1') if step == 'split' else dict(DMSH_VK_ZSTD_LEVEL='3')
     # PEANUTS: a desktop checkout can build the locked translator. The phone has its own native one.
     helper = REPO / 'peanuts/scripts'
     if step == 'shaders' and 'XLATE' not in os.environ and (helper / 'prepare_pc_translator.py').is_file():
@@ -104,6 +162,16 @@ def peanuts_env(step):
             raise Error(f'desktop translator: {error}') from error
     return {k: v for k, v in kw.items() if k not in os.environ}
 # PEANUTS end
+
+
+def windows_shader_workers(py, J):
+    """PEANUTS(upstream-candidate): on Windows, vk_android_build.py's worker processes (DMSH_VK_WORKER, DMSH_VK_WORKERS = J) run through vk_android_win.py, which puts
+    the Windows adaptations into each worker. vk_android_build.py's threads share one interpreter, and the Python half of each shader holds its GIL: Minecraft
+    Dungeons II's 15,826 shaders took 41 minutes there with the CPU at 25-50 % for J=8. Its other ways off the GIL do not run on Windows (DMSH_VK_PROCS needs the
+    translator as a .so). The library is byte-identical to the threads' build (split_pool.PipePool: the parent still writes it). A value in the environment wins"""
+    if not WINDOWS or 'DMSH_VK_WORKER' in os.environ or J < 2: return {}
+    q = lambda p: '"' + str(p).replace('\\', '/') + '"'   # shlex.split (vk_android_build.py) keeps neither backslashes nor unquoted spaces
+    return {'DMSH_VK_WORKER': f'{q(py)} {q(VK_BUILD_WIN)} --pool-worker', 'DMSH_VK_WORKERS': os.environ.get('DMSH_VK_WORKERS', str(J))}
 
 
 def windows_job():
@@ -283,7 +351,7 @@ def collect_nros(exe, romfs, work, in_process=False):
         shutil.rmtree(work / 'android-nro.partial', ignore_errors=True)   # left by a version that renamed the folder into place
         if coll.exists(): shutil.rmtree(coll)
         coll.mkdir()
-        stage(f'finding the NROs {len(nrrs)} NRR file{"s" if len(nrrs) != 1 else ""} register{"" if len(nrrs) != 1 else "s"}')
+        stage('finding the rest of the game\'s code')  # PEANUTS: build text in the player's words (0.1.8)
         args, log = [str(romfs), str(coll), '--exefs', str(exe)], work / 'nro_collect.log'
         if in_process: rc = run_in_process(REPO / 'dm/tools/nro_collect.py', args, {'DM_NRO_COLLECT_J': '1'}, log)
         else:
@@ -297,10 +365,30 @@ def collect_nros(exe, romfs, work, in_process=False):
     return got
 
 
-def place_nros(coll, out):   # the collection's nro.tsv into the pack (after the NROs' rewrite), or none for a game without NROs
+def place_nros(coll, out, extra=()):   # the collection's nro.tsv into the pack (after the NROs' rewrite), or none for a game without NROs; PEANUTS: extra, the mods' rows (mod_nros)
     t = Path(out) / 'nro.tsv'
-    if coll is None or not (Path(coll) / 'nro.tsv').is_file(): t.unlink(missing_ok=True); return
-    tmp = Path(out) / 'nro.tsv.partial'; shutil.copyfile(Path(coll) / 'nro.tsv', tmp); os.replace(tmp, t)
+    have = coll is not None and (Path(coll) / 'nro.tsv').is_file()
+    if not have and not extra: t.unlink(missing_ok=True); return
+    text = (Path(coll) / 'nro.tsv').read_text(encoding='utf-8') if have else '# name\tsha256\tsize\tnrr\twhere\n'
+    tmp = Path(out) / 'nro.tsv.partial'; write_lf(tmp, text + ''.join(r + '\n' for r in extra)); os.replace(tmp, t)
+
+
+# PEANUTS begin: NROs from mods (--mod-nro): code a mod's code loads at run time with nn::ro (Cobalt's plugins, sd:/engage/mods/<mod>/<name>.nro; Skyline's,
+# romfs/skyline/plugins/). The game's NRRs do not list them, so they are not collected from the RomFS: each is rewritten like the game's NROs and listed in the pack's
+# nro.tsv with its SHA-256, by which the host's LoadModule finds it (hle_ro.c). A file that is no NRO is left out with a line, as the console's loader refuses it
+def mod_nros(paths):
+    """({name: path}, [nro.tsv rows]) of the --mod-nro files: names mnro<i> in the order given (the mods' priority order), one per SHA-256"""
+    got, rows, seen = {}, [], set()
+    for p in map(Path, paths):
+        b = p.read_bytes() if p.is_file() else b''
+        if b[0x10:0x14] != b'NRO0': print(f'  [RED] {p}: not an NRO, left out'); continue
+        h = hashlib.sha256(b).hexdigest()
+        if h in seen: continue
+        seen.add(h); n = f'mnro{len(got)}'; got[n] = p
+        rows.append(f'{n}\t{h}\t{len(b)}\tmod\t{p}')
+    if got: print(f'  NROs: {len(got)} from mods ({", ".join(f"{n} {p.name}" for n, p in got.items())})', flush=True)
+    return got, rows
+# PEANUTS end
 
 
 def unfinished_nros(out):   # the pack's NROs whose rewrite did not finish: '<name> (<files> missing)'
@@ -374,9 +462,9 @@ def other_version_keys(g, ver):
     return keys
 
 
-def may_lack(g, ver=None):
-    """The keys a dump of version ver may lack: shader_optional.tsv's, and the other listed versions' own (other_version_keys)"""
-    return optional_keys(g) | other_version_keys(g, ver)
+def may_lack(g, ver=None, other=None):
+    """The keys a dump of version ver may lack: shader_optional.tsv's, and the other listed versions' own (other_version_keys, or the caller's already read set)"""
+    return optional_keys(g) | (other_version_keys(g, ver) if other is None else other)
 # PEANUTS end
 
 
@@ -498,10 +586,29 @@ def nso_zbic(path):   # whether the module's segments are ZBIC (NSO flag bit 7, 
     return b[:4] == b'NSO0' and bool(int.from_bytes(b[0xc:0x10], 'little') & 0x80)
 
 
+# PEANUTS begin: the app's heat pause holds the rewrite where it is (PackService.hold, GitHub #803). It ended the tool at each pause, and the code step began
+# again from 0 on the next start: 74 times in 4 hours on an AYN Odin 3 on its charger
+def held():
+    """Whether the app holds the step now: its PN_HOLD_FILE is there"""
+    h = os.environ.get('PN_HOLD_FILE')
+    return bool(h) and os.path.exists(h)
+
+
+def wait_while_held(out=None):
+    """Waits while the app holds the step (held), a stop (the app's interrupt) still ending it; True when it waited"""
+    if not held(): return False
+    if out: print('  held where it is (the phone is too hot): it goes on from here', file=out, flush=True)
+    while held(): time.sleep(0.5)
+    if out: print('  going on from where it was held', file=out, flush=True)
+    return True
+# PEANUTS end
+
+
 class ProgressTee:
     """A tool's output stream in run_in_process: everything to the file f; its "progress <done> <total> ..." lines also to out (this script's own output, the
-    step log Prepare reads), as "progress <n> 1000 code" with the tool's fraction placed in [base, base + width) of the step's 1000"""
-    def __init__(self, f, out, base, width): self.f, self.out, self.base, self.width, self.part = f, out, base, width, ''
+    step log Prepare reads), as "progress <n> 1000 code" with the tool's fraction placed in [base, base + width) of the step's 1000
+    PEANUTS: hold: the tool runs in this thread (run_in_process), so a hold (held) waits here, at its next progress line (#803)"""
+    def __init__(self, f, out, base, width, hold=False): self.f, self.out, self.base, self.width, self.part, self.hold = f, out, base, width, '', hold   # PEANUTS: hold
     def write(self, s):
         self.f.write(s)
         self.part += s
@@ -510,6 +617,7 @@ class ProgressTee:
             w = line.split()
             if len(w) >= 3 and w[0] == 'progress' and w[1].isdigit() and w[2].isdigit() and int(w[2]):
                 print(f'progress {self.base + self.width * min(int(w[1]), int(w[2])) // int(w[2])} 1000 code', file=self.out, flush=True)
+                if self.hold: wait_while_held(self.out)   # PEANUTS: #803
         return len(s)
     def flush(self): self.f.flush()
     def isatty(self): return False
@@ -518,17 +626,30 @@ class ProgressTee:
 def run_in_process(script, args, env, log, progress=None):
     """script run as `python3 script args` would run it, in this process: its sys.argv, env added to os.environ, stdout and stderr to the file log;
     everything put back after it (the modules it imported from outside the standard library are dropped, so the next run starts afresh). → its exit code.
-    progress: (base, width) to pass the tool's progress lines on to this script's output (ProgressTee)"""
+    progress: (base, width) to pass the tool's progress lines on to this script's output (ProgressTee)
+    PEANUTS: the tool sees DM_IN_PROCESS=1. One that would run itself again with more variables (patch_nso.py's DM_PATCH_FRONT, an os.execve the app's process does not allow)
+    ends with sys.exit({'rerun_env': {...}}) instead; it is run again with them, after the first run is undone (its memory freed), its output appended to the same log"""
+    extra = {}
+    for attempt in range(3):
+        code, rerun = _run_in_process_once(script, args, {**env, **extra, 'DM_IN_PROCESS': '1'}, log, progress, 'a' if attempt else 'w')
+        if not rerun or rerun.items() <= extra.items(): return code if not rerun else 1
+        extra.update(rerun)
+    return 1
+
+
+def _run_in_process_once(script, args, env, log, progress, mode):   # PEANUTS: run_in_process's single run → (exit code, the rerun variables the tool asked for or None)
     saved = (sys.argv, list(sys.path), dict(os.environ), set(sys.modules), sys.stdout, sys.stderr, os.getcwd())
-    code = 0
-    with open(log, 'w', buffering=1, encoding='utf-8', errors='backslashreplace') as f:
-        sys.stdout = sys.stderr = ProgressTee(f, saved[4], *progress) if progress else f
+    code, rerun = 0, None
+    with open(log, mode, buffering=1, encoding='utf-8', errors='backslashreplace') as f:
+        sys.stdout = sys.stderr = ProgressTee(f, saved[4], *progress, hold=True) if progress else f   # PEANUTS: hold (#803)
         try:
             os.environ.update(env); sys.argv = [str(script)] + [str(a) for a in args]; sys.path.insert(0, str(Path(script).parent))
             runpy.run_path(str(script), run_name='__main__')
         except SystemExit as e:
             if e.code is None: code = 0
             elif isinstance(e.code, int): code = e.code
+            elif isinstance(e.code, dict) and isinstance(e.code.get('rerun_env'), dict):   # PEANUTS: the rerun the tool asks for
+                rerun = {str(k): str(v) for k, v in e.code['rerun_env'].items()}
             else: print(e.code, file=f); code = 1
         except BaseException:
             import traceback; traceback.print_exc(); code = 1
@@ -539,7 +660,92 @@ def run_in_process(script, args, env, log, progress=None):
             std = os.path.realpath(sys.base_prefix) + os.sep
             for m in set(sys.modules) - mods:
                 if not os.path.realpath(getattr(sys.modules.get(m), '__file__', None) or '').startswith(std): sys.modules.pop(m, None)
-    return code
+    return code, rerun   # PEANUTS
+
+
+# PEANUTS begin: the phone's rewrite on its fast cores (issue #120, peanuts/docs/INCREMENTAL-BUILD.md "The rewrite on the fast cores")
+REWRITE_RERUN = 75                 # the worker's exit when its tool asked to be run again: the variables are on its last line, after RERUN_LINE
+RERUN_LINE = 'pn-rewrite-rerun '   # (a tool's own exit 75, or such a line alone, is not a rerun)
+REWRITE_BOOT = ('import json, runpy, sys\n'
+                'sys.argv = sys.argv[1:]; sys.path.insert(0, sys.argv[0].rsplit("/", 1)[0])\n'
+                'try: runpy.run_path(sys.argv[0], run_name="__main__")\n'
+                'except SystemExit as e:\n'
+                '    r = e.code.get("rerun_env") if isinstance(e.code, dict) else None\n'
+                '    if not isinstance(r, dict): raise\n'
+                '    sys.stderr.flush()\n'
+                '    print(%r + json.dumps({str(k): str(v) for k, v in r.items()}), flush=True)\n'
+                '    sys.exit(%d)\n') % (RERUN_LINE, REWRITE_RERUN)
+
+
+def pn_rewrite_worker(script, args, env, log, progress=None):
+    """script (patch_nso.py) as `python3 script args`, in a worker process of its own (DM_SPLIT_WORKER: nxpack_worker, a Python without the app's threads, as the
+    split's workers), with DM_REWRITE_J = PN_REWRITE_J: its x18 and spin phases fork that many workers there (patch_nso.py in_forks; the phone's Python has no
+    _multiprocessing, and the app's own process must not fork). The same output as run_in_process: the file log, its progress lines passed on (ProgressTee).
+    → its exit code; None with no worker command or PN_REWRITE_J below 2 (run_in_process then, one core). A stop (this process interrupted) ends the worker
+    and its forks (their own process group)
+    The tool sees DM_IN_PROCESS=1, as in run_in_process: the worker cannot exec either (Android refuses an exec of a file in the app's data), so a tool that
+    would run itself again with more variables (patch_nso.py's DM_PATCH_FRONT, #177) asks with sys.exit({'rerun_env': {...}}); REWRITE_BOOT passes that on
+    (RERUN_LINE, REWRITE_RERUN) and it is run again with them in a new worker, its output appended to the same log. One that asks again for the same fails.
+    (Found in review: without it the worker took the os.execve path, and DAVE THE DIVER stopped at "Rewriting the game's code" again)"""
+    cmd = os.environ.get('DM_SPLIT_WORKER', '').split()
+    try: j = int(os.environ.get('PN_REWRITE_J') or 1)
+    except ValueError: j = 1
+    if not cmd or j < 2: return None
+    extra = {}
+    for attempt in range(3):
+        code, rerun = _rewrite_worker_once(cmd, script, args, {**env, **extra, 'DM_REWRITE_J': str(j), 'DM_IN_PROCESS': '1'}, log, progress,
+                                           'a' if attempt else 'w')
+        if not rerun or rerun.items() <= extra.items(): return code if not rerun else 1
+        extra.update(rerun)
+    return 1
+
+
+def _rewrite_worker_once(cmd, script, args, env, log, progress, mode):   # pn_rewrite_worker's single run → (exit code, the rerun variables the tool asked for or None)
+    import json
+    with open(log, mode, buffering=1, encoding='utf-8', errors='backslashreplace') as f:
+        tee = ProgressTee(f, sys.stdout, *progress) if progress else f
+        p = subprocess.Popen(cmd + ['-c', REWRITE_BOOT, str(script)] + [str(a) for a in args], env={**os.environ, **env},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='backslashreplace',
+                             start_new_session=True)
+        # the pipe is read in a thread: a stop (an exception the packer raises in this thread, at its next bytecode) reached a read of it only with the
+        # worker's next line, and in_forks' parent prints one only as each child is done (ACNH's spin phase on two workers: about 30 s), past the 20 s
+        # after which PackService ends the process (found in review); a read that fails (the log's storage full) ends the worker here as before
+        import threading
+        failed, last = [], ['']
+
+        def pump():
+            try:
+                for line in p.stdout: tee.write(line); last[0] = line
+            except BaseException as e: failed.append(e)
+        reader = threading.Thread(target=pump, name='pn-rewrite-log', daemon=True)
+        try:
+            reader.start()
+            stopped = False   # PEANUTS: the worker and its forks stopped for the app's heat pause (held, #803): SIGSTOP, then SIGCONT, so it goes on where it was
+            while reader.is_alive():
+                reader.join(0.5)
+                # PEANUTS begin
+                if held() != stopped:
+                    stopped = not stopped
+                    try: os.killpg(p.pid, signal.SIGSTOP if stopped else signal.SIGCONT)
+                    except OSError: pass
+                    print('  held where it is (the phone is too hot): it goes on from here' if stopped else '  going on from where it was held', flush=True)
+                # PEANUTS end
+            if failed: raise failed[0]
+            code = p.wait()
+            if code != REWRITE_RERUN or not last[0].startswith(RERUN_LINE): return code, None
+            try: rerun = json.loads(last[0][len(RERUN_LINE):])
+            except ValueError: return 1, None
+            return (0, {str(k): str(v) for k, v in rerun.items()}) if isinstance(rerun, dict) and rerun else (1, None)
+        except BaseException:
+            try: os.killpg(p.pid, signal.SIGKILL)
+            except OSError: pass
+            p.wait()
+            reader.join(5)
+            raise
+        finally:
+            try: p.stdout.close()
+            except OSError: pass
+# PEANUTS end
 
 
 def staging(out, m):   # where a module is rewritten before it goes into the pack (inside it: same file system, so the swap is renames)
@@ -585,6 +791,12 @@ def write_orig(src, out, m):   # PEANUTS
     return len(buf)
 
 
+def pn_reuse():   # PEANUTS: dm/peanuts/reuse/rewrite_reuse.py (issue #120)
+    sys.path.insert(0, str(REPO / 'dm/peanuts/reuse'))
+    import rewrite_reuse
+    return rewrite_reuse
+
+
 def rewrite(py, srcs, out, jobs, g, in_process=False, xmod=None):
     """patch_nso.py --target android on each module into out (each its own <module>.* files); a module whose key file matches is kept. Each module is
     rewritten into a staging folder and swapped in when it is complete (swap_in), so a run stopped part way never leaves new code with old tables.
@@ -607,6 +819,7 @@ def rewrite(py, srcs, out, jobs, g, in_process=False, xmod=None):
             if ok:
                 if have != key: tmp = out / f'{m}.android.key.tmp'; write_lf(tmp, key + '\n'); os.replace(tmp, kf)   # the same rewrite: its key as rewrite_key's (upgrade_keys)
                 print(f'  {m}: unchanged, kept'); continue
+        if m not in xmod and (pn_reuse().keep(m, src, out, g, key, REWRITER) or pn_reuse().restore(m, src, out, g, key, REWRITER)): continue   # PEANUTS: the key moved, the module's part of it did not; or the pack has none and the app's copy of its last rewrite is it (issue #120, dm/peanuts/reuse/rewrite_reuse.py)
         todo[m] = (src, key)
     for m in todo: (out / f'{m}.android.key').unlink(missing_ok=True)   # every module to rewrite is unfinished from here on: no mix of old and new modules passes
     if in_process:
@@ -622,11 +835,12 @@ def rewrite(py, srcs, out, jobs, g, in_process=False, xmod=None):
         for n, (m, (src, key)) in enumerate(todo.items(), 1):
             kf = out / f'{m}.android.key'; kf.unlink(missing_ok=True)
             shutil.rmtree(staging(out, m), ignore_errors=True)
-            stage(f'rewriting {m} ({n} of {len(todo)})')
+            stage(f'part {n} of {len(todo)}')  # PEANUTS: build text in the player's words (0.1.8)
             print(f'  {m}: rewriting {src} (in process)', flush=True)
             t0 = time.monotonic()
             width = 1000 * size[m] // total
-            rc = run_in_process(REPO / 'dm/tools/patch_nso.py', [str(files[m]), staging(out, m), m, '--target', 'android', *xargs(m)], {'DM_GAME': g.id, 'DM_REWRITE_J': '1'}, out / f'rewrite_{m}.log', (base, width))   # PEANUTS: xargs
+            rc = pn_rewrite_worker(REPO / 'dm/tools/patch_nso.py', [str(files[m]), staging(out, m), m, '--target', 'android', *xargs(m)], {'DM_GAME': g.id}, out / f'rewrite_{m}.log', (base, width))   # PEANUTS: on the fast cores (issue #120)
+            if rc is None: rc = run_in_process(REPO / 'dm/tools/patch_nso.py', [str(files[m]), staging(out, m), m, '--target', 'android', *xargs(m)], {'DM_GAME': g.id, 'DM_REWRITE_J': '1'}, out / f'rewrite_{m}.log', (base, width))   # PEANUTS: xargs; pn_rewrite_worker
             if rc:
                 tail = (out / f'rewrite_{m}.log').read_text(errors='replace').splitlines()[-20:]
                 raise Error(f'patch_nso.py exit code {rc} on {m}:\n' + '\n'.join(tail))
@@ -635,6 +849,11 @@ def rewrite(py, srcs, out, jobs, g, in_process=False, xmod=None):
             print(f'  {m}: done ({time.monotonic() - t0:.1f} s)', flush=True)
         if todo: print('progress 1000 1000 code', flush=True)
         return
+    # PEANUTS(upstream-candidate): each module's rewrite workers by its share of the code to rewrite, not the threads split evenly: main is most of a game's code
+    # (LEGO 2K Drive: 98 of 106 MB), and an even split gave it 2 of 8 threads while sdk and subsdk0, done in seconds, held the rest
+    files = {m: rewriter_src(todo[m][0], out, m) for m in todo}
+    sizes = {m: max(1, os.path.getsize(files[m])) for m in todo}
+    share = {m: max(1, round((os.cpu_count() or 4) * sizes[m] / max(1, sum(sizes.values())))) for m in todo}
     procs = {}
     try:
         pending = list(todo)
@@ -643,7 +862,7 @@ def rewrite(py, srcs, out, jobs, g, in_process=False, xmod=None):
                 m = pending.pop(0); kf = out / f'{m}.android.key'; kf.unlink(missing_ok=True); shutil.rmtree(staging(out, m), ignore_errors=True)
                 print(f'  {m}: rewriting {todo[m][0]}', flush=True)
                 log = open(out / f'rewrite_{m}.log', 'w')
-                procs[m] = (subprocess.Popen([py, str(REPO / 'dm/tools/patch_nso.py'), str(rewriter_src(todo[m][0], out, m)), str(staging(out, m)), m, '--target', 'android', *xargs(m)], env=env, stdout=log, stderr=subprocess.STDOUT), log)   # PEANUTS: xargs
+                procs[m] = (subprocess.Popen([py, str(REPO / 'dm/tools/patch_nso.py'), str(files[m]), str(staging(out, m)), m, '--target', 'android', *xargs(m)], env=dict(env, DM_REWRITE_J=str(share[m])), stdout=log, stderr=subprocess.STDOUT), log)   # PEANUTS: xargs
             for m in list(procs):
                 p, log = procs[m]
                 if p.poll() is None: continue
@@ -665,27 +884,37 @@ def variants(g):
     return [(v[0], (v[1] if len(v) > 1 and v[1] else 'main').replace(',', ' ').split()) for v in g.values('variant') if v and v[0]]
 
 
-def rewrite_variants(py, srcs, out, g, in_process=False):
+def rewrite_variants(py, srcs, out, g, in_process=False, modded=(), xmod=None):   # PEANUTS: modded, xmod
     """Each variant row's modules rewritten again with DM_PATCH_VARIANT=<name> (patch_nso.py VARIANT_CUTS: a game's native 4:3 mod) into out/<name>/,
     keyed '<the module's rewrite_key> variant=<name>' (the launcher's PackCheck checks it the same way); a module whose key matches is kept. Both versions
     stay in the pack, so the launcher's Game settings › Aspect ratio switches between them without another Prepare: the host loads a module from
     out/<name>/ when DM_PATCH_VARIANT=<name> (loader.c)"""
+    xmod = xmod or {}   # PEANUTS: {module: layout file}, as rewrite() takes it
     for v, mods in variants(g):
         if not v.isalnum(): raise Error(f'{g.id}: variant name {v!r} is not a plain folder name')
         vout = out / v; vout.mkdir(exist_ok=True)
         for m in mods:
             if m not in srcs: raise Error(f'{g.id}: variant {v} names module {m}, which the profile does not have')
-            key = rewrite_key(srcs[m], g) + f' variant={v}'; kf = vout / f'{m}.android.key'
+            key = rewrite_key(srcs[m], g)
+            if m in xmod: key = xmod_keys([key], xmod[m])[0]   # PEANUTS: a module with cross-module branches, keyed as rewrite() keys it
+            key += f' variant={v}'; kf = vout / f'{m}.android.key'
             if (vout / f'{m}.patched.bin').is_file() and kf.is_file() and kf.read_text().strip() == key:
                 print(f'  {m} ({v}): unchanged, kept'); continue
             kf.unlink(missing_ok=True); shutil.rmtree(staging(vout, m), ignore_errors=True)
+            (vout / f'{m}.xmod.tsv').unlink(missing_ok=True)   # PEANUTS: an earlier build's table, which the loader would apply; this rewrite writes it again when m has one (cross_module removes the pack's own the same way)
             print(f'  {m} ({v}): rewriting', flush=True)
             t0, src, log = time.monotonic(), rewriter_src(srcs[m], out, m), vout / f'rewrite_{m}.log'
-            args = [str(src), str(staging(vout, m)), m, '--target', 'android']
-            if in_process: rc = run_in_process(REPO / 'dm/tools/patch_nso.py', args, {'DM_GAME': g.id, 'DM_REWRITE_J': '1', 'DM_PATCH_VARIANT': v}, log)
+            args = [str(src), str(staging(vout, m)), m, '--target', 'android'] + (['--xmod', str(xmod[m])] if m in xmod else [])   # PEANUTS: its <m>.xmod.tsv in out/<name>/ too, which the loader reads there (xmod_apply)
+            if in_process:
+                rc = pn_rewrite_worker(REPO / 'dm/tools/patch_nso.py', args, {'DM_GAME': g.id, 'DM_PATCH_VARIANT': v}, log)   # PEANUTS: on the fast cores, as the module's first rewrite (issue #120)
+                if rc is None: rc = run_in_process(REPO / 'dm/tools/patch_nso.py', args, {'DM_GAME': g.id, 'DM_REWRITE_J': '1', 'DM_PATCH_VARIANT': v}, log)
             else:
                 with open(log, 'w') as f:
                     rc = subprocess.call([py, str(REPO / 'dm/tools/patch_nso.py'), *args], env=child_env(DM_GAME=g.id, DM_PATCH_VARIANT=v), stdout=f, stderr=subprocess.STDOUT)
+            if rc and rc > 0 and m in modded:   # PEANUTS: a build with code mods (a worker the system killed, rc < 0, is an error as any other): the variant's cuts assert the game's own bytes, which a mod changed (Animal Crossing: New Horizons'
+                # 60 fps speed fix imported as a mod beside its built-in variant). That build has no variant of its own; the pack is made all the same
+                print(f'  variant {v}: not made, a mod changes {m} (patch_nso.py exit code {rc}: {" / ".join(log.read_text(errors="replace").splitlines()[-2:])})', flush=True)
+                shutil.rmtree(vout, ignore_errors=True); break
             if rc:
                 tail = log.read_text(errors='replace').splitlines()[-20:]
                 raise Error(f'patch_nso.py exit code {rc} on {m} (variant {v}):\n' + '\n'.join(tail))
@@ -736,6 +965,38 @@ def library_current(lib_dir, g):
     return (lib_dir / VK_LIB).is_file() and st.get('game') == g.id and st.get('inputs') == dmsh_chain.inputs(g)
 
 
+# PEANUTS: the split package a library was built from (#670). The library's own stamp (inputs.tsv) names the profile's inputs only, so a package that changed
+# under the same profile (shaders captured from a run added to it, a split of another dump) left a library that was called current and packed without them.
+# The package's digest goes in a file beside the library in the cache (not in the library, whose files are the chain's), and a library is taken only with it.
+PKG_STAMP = '.package'   # <cache>/<library name>.package
+
+
+def package_digest(pkg):
+    """Digest of a split package folder: every file under it, by its path in the folder and its bytes"""
+    h = hashlib.sha256()
+    for f in sorted(p for p in pkg.rglob('*') if p.is_file()):
+        h.update(f.relative_to(pkg).as_posix().encode() + b'\0' + str(f.stat().st_size).encode() + b'\0')
+        with f.open('rb') as fh:
+            for b in iter(lambda: fh.read(1 << 20), b''): h.update(b)
+    return h.hexdigest()[:16]
+
+
+def package_stamp(lib_dir):
+    return lib_dir.with_name(lib_dir.name + PKG_STAMP)
+
+
+def package_current(lib_dir, pkg):
+    """True when the library in lib_dir was built from the package in pkg, as far as can be told. No package folder: there is nothing to compare, the library is
+    what there is. A library from before its package was stamped: current when no file of the package is newer than the library (then stamped with the package)"""
+    if not pkg.is_dir(): return True
+    st, digest = package_stamp(lib_dir), package_digest(pkg)
+    if st.is_file(): return st.read_text(encoding='utf-8').strip() == digest
+    try: built = (lib_dir / VK_LIB).stat().st_mtime_ns
+    except OSError: return False
+    if any(p.is_file() and p.stat().st_mtime_ns > built for p in pkg.rglob('*')): return False
+    write_lf(st, digest + '\n'); return True
+
+
 def map_keys(path):
     """The keys of a shader_map.tsv (column 4 of its package rows)"""
     with open(path) as f: return {c[3] for c in (l.rstrip('\n').split('\t') for l in f) if len(c) > 4 and c[0].endswith('.bin')}
@@ -765,7 +1026,7 @@ def ooz_split_checked(ooz, g, tmp, ver=None):
     check there is. So the split in <tmp> counts only when its keys are exactly the profile's, but for the keys shader_optional.tsv gives to another build; one
     key missing or one key more stops the pack, and nothing of that split is used. (vk_android_build.py then hashes every record against its key again.)"""
     want, have = map_keys(g.dir / 'shader_map.tsv'), map_keys(tmp / 'shader_map.tsv')
-    lost, more = sorted(k for k in want - have if k not in may_lack(g, ver)), sorted(have - want)
+    lost, more = sorted((want - have) - may_lack(g, ver)), sorted(have - want)   # PEANUTS: load the optional-key tables once per split
     if lost or more:
         eg = lambda ks: f' (e.g. {", ".join(ks[:3])})' if ks else ''
         raise Error(f'the shaders decoded with the ooz Oodle decoder ({ooz}, DM_OODLE_OOZ) are not the profile\'s: {len(lost)} of the {len(want)} keys in its shader_map.tsv '
@@ -875,10 +1136,11 @@ def split_shaders(a, g, vdir, pkg, parts=None, aoc=(), nros=None):   # parts: th
     if (g.dir / 'shader_map.tsv').is_file():
         want, have = map_keys(g.dir / 'shader_map.tsv'), map_keys(tmp / 'shader_map.tsv')
         missing = sorted(want - have)
-        if hard := [k for k in missing if k not in may_lack(g, ver)]:   # PEANUTS: may_lack (was optional_keys): the other listed versions' shaders are checked first
+        other = other_version_keys(g, ver)   # PEANUTS: read the profile's version table once, even when thousands of keys differ
+        if hard := sorted(set(missing) - may_lack(g, ver, other)):   # PEANUTS: keys from other listed versions may be absent
             raise Error(lacking_shaders(g, rd, hard, len(want), getattr(a, 'dlc_count', None), tmp, shader_versions(g) != [f'v{ver}']))   # PEANUTS: names DLC that was not imported as a possible reason, only for tables of this one version
         # PEANUTS: the one plain line for a dump of one of the versions the tables are the union of (the phone's: PackService.splitMatchesProfile)
-        if theirs := [k for k in missing if k in other_version_keys(g, ver)]:
+        if theirs := set(missing) & other:   # PEANUTS: reuse the same version table
             print(f'shaders: {len(theirs):,} of {len(want):,} shaders in this app\'s table belong to other versions of the game ({", ".join(other_versions(g, ver))}): not needed for v{ver}', flush=True)
         for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv'):
             if (g.dir / f).is_file() and table_lines(g.dir / f) != table_lines(tmp / f):   # the comment lines name the game and the split's wording at the time
@@ -907,16 +1169,20 @@ def pack_shaders(a, g, work, out, vdir, parts=None, aoc=()):
     v = vk_chain(); name = VK_PREFIX + v
     cache = (a.shader_cache or work / 'android-shaders' / 'lib').resolve(); lib = cache / name
     dst = out / 'shaders' / name
-    stage('checking the shader library')
-    if not library_current(lib, g):
+    stage('checking the saved shaders')  # PEANUTS: build text in the player's words (0.1.8)
+    pkg = (a.shader_pkg or work / 'android-shaders' / 'pkg').resolve()
+    current = library_current(lib, g)
+    if current and not package_current(lib, pkg):   # PEANUTS: the profile's inputs are the same, the package is not (#670)
+        print(f'shaders: {lib} was built from another shader package than {pkg}: building it again', flush=True); current = False
+    if not current:
         if a.in_process: raise Error(f'no current shader library {lib}: --in-process does not build one yet (vk_android_build.py starts the translator and spirv-val as programs); --no-shaders packs without')
-        pkg = (a.shader_pkg or work / 'android-shaders' / 'pkg').resolve()
         if not pkg.is_dir(): split_shaders(a, g, vdir, pkg, parts, aoc, collected_nros(work))   # also into a --shader-pkg folder that is not there yet
         py = shader_python(a.shader_python)
         print(f'shaders: building the Vulkan library {lib} from {pkg} with {py} (J={a.J}; about 10 minutes on DKB)', flush=True)
         swork = shader_work(a, work); swork.mkdir(parents=True, exist_ok=True)   # PEANUTS(upstream-candidate): beside a --shader-cache folder (shader_work)
         env = child_env(DM_GAME=g.id, J=str(a.J), WORK=str(swork))
-        env.update(peanuts_env('shaders'))   # PEANUTS: as the phone's shaders step (PackService): zstd 6
+        env.update(peanuts_env('shaders'))   # PEANUTS: as the phone's shaders step (PackService): zstd 3
+        env.update(windows_shader_workers(py, a.J))   # PEANUTS(upstream-candidate): Windows, the shaders in worker processes
         keys = selected_keys(g.dir)   # a profile with a selected set (shader_seen.tsv): only its shaders, as the phone builds them (PackService, ShaderLibs.selection)
         if keys is not None:
             if not keys: raise Error('the profile\'s shader_seen.tsv names none of the shaders of its shader_map.tsv')   # PEANUTS(upstream-candidate): no substitutions.
@@ -938,6 +1204,7 @@ def pack_shaders(a, g, work, out, vdir, parts=None, aoc=()):
             r = subprocess.run([py, str(VK_BUILD_WIN if WINDOWS or sys.platform.startswith('linux') else VK_BUILD), '--target', 'vulkan', str(pkg), str(cache), *args], env=env)   # PEANUTS: on Linux too, for the translator's start (the repository's apphost is the Mac's; vk_android_win.py starts the dlls with dotnet)
         if r.returncode: raise Error(f'vk_android_build.py exit code {r.returncode} (a package that lacks the profile\'s shaders stops it: delete {pkg} and the split runs again)')
         if not library_current(lib, g): raise Error(f'vk_android_build.py finished but {lib} is not a full library of {g.id} with the current inputs')
+        if pkg.is_dir(): write_lf(package_stamp(lib), package_digest(pkg) + '\n')   # PEANUTS: the package it was built from (#670)
     else: print(f'shaders: {lib} is current (game {g.id}, inputs {dmsh_chain.inputs(g)})')
     dst.mkdir(parents=True, exist_ok=True)
     if not (lib / dmsh_chain.STAMP).is_file():   # a library copied without its stamp: written from its header (library_current took it from there)
@@ -947,8 +1214,8 @@ def pack_shaders(a, g, work, out, vdir, parts=None, aoc=()):
         s_, d_ = lib / f, dst / f
         if d_.is_file() and d_.stat().st_size == s_.stat().st_size and d_.stat().st_mtime_ns == s_.stat().st_mtime_ns: continue
         tmp = d_.with_name(f + '.partial')
-        if f == VK_LIB: copy_counted(s_, tmp, 'copying the shader library into the pack')
-        else: shutil.copy2(s_, tmp)
+        if f == VK_LIB: copy_counted(s_, tmp, 'copying the shaders into the build')  # PEANUTS: build text in the player's words (0.1.8)
+        else: shutil.copyfile(s_, tmp); copy_time(s_, tmp)   # PEANUTS(upstream-candidate): not copy2, whose copystat stops on a microSD card (copy_time, #495)
         os.replace(tmp, d_)   # replace: Windows' rename does not take an existing name
     others = sorted(o.name for o in (out / 'shaders').iterdir() if o.name != name and o.name.startswith(VK_PREFIX) and o.is_dir())
     if others:   # kept: another APK (the test and the play app, an older build) may load one of them from this pack; delete by hand to save the space
@@ -963,7 +1230,7 @@ def scene_overlays(g, romfs, out):
     d = out / 'scene_res'
     if not g.values('scene_scale_palette'):
         shutil.rmtree(d, ignore_errors=True); return []
-    stage('writing the scene resolution overlays')
+    stage('saving the resolution settings for each scene')  # PEANUTS: build text in the player's words (0.1.8)
     sys.path.insert(0, str(REPO / 'dm/tools'))
     import scene_res
     try:
@@ -979,6 +1246,47 @@ def scene_overlays(g, romfs, out):
         print(f'[RED] scene resolution overlays not made: {type(e).__name__}: {e}', flush=True)
         shutil.rmtree(d, ignore_errors=True); return []
     return [(m[0], f'scene_res/{m[0]}') for m in made]
+
+
+# PEANUTS begin: a variant's own game data and the pack.tsv rows of complete variants (Animal Crossing: New Horizons' 60 fps speed fix, dm/games/01006F8002326000/speedfix60)
+def variant_cut_builds(g):
+    """{(variant, build ID)} of the profile's patches.py VARIANT_CUTS (the builds each variant has cuts for: patch_nso.py rewrites any other build without them)"""
+    pp = g.dir / 'patches.py'
+    if not pp.is_file(): return set()
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(f'patches_{g.id}', pp); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)   # pyright: ignore[reportOptionalMemberAccess]
+    return {(v, b) for v, builds in getattr(m, 'VARIANT_CUTS', {}).items() for b in builds}
+
+
+def variant_overlays(g, romfs, out, ids):
+    """The variants the pack holds complete, [(variant, its RomFS overlay folder in the pack or '-')]: each module of the variant row rewritten into out/<variant>/
+    with its key, every one of them a build the variant has cuts for (variant_cut_builds), and its game.tsv variant_romfs rows (dm/tools/romfs_rows.py) applied to
+    this RomFS into out/<variant>/romfs/, the files they were applied to into out/<variant>/romfs-orig/ (Pack.variantOriginals: the launcher merges a mod's copy
+    of one of those files into the variant's, dev.peanuts.mods.VariantMerge). Anything else (another game version, a build with code mods, rows that do not apply) is a line in the log and no row: the
+    launcher then does not start the variant (Pack.variantReady). The pack is made all the same"""
+    rows = {r[0]: r[1] for r in g.values('variant_romfs') if len(r) > 1}
+    out_rows = []
+    for v, mods in variants(g):
+        vout = out / v
+        lacking = [m for m in mods if not (vout / f'{m}.patched.bin').is_file() or not (vout / f'{m}.android.key').is_file()]
+        uncut = [m for m in mods if m in ids and (v, ids[m]) not in variant_cut_builds(g)]
+        if lacking or uncut:
+            print(f'[YELLOW] variant {v} not offered: ' + '; '.join(([f'no rewritten {", ".join(lacking)}'] if lacking else [])
+                  + ([f'no cuts for build {", ".join(ids[m] for m in uncut)} of {", ".join(uncut)}'] if uncut else [])), flush=True)
+            shutil.rmtree(vout / 'romfs', ignore_errors=True); shutil.rmtree(vout / 'romfs-orig', ignore_errors=True); continue
+        if v not in rows: out_rows.append((v, '-')); continue
+        label = next((r[2] for r in g.values('variant') if r and r[0] == v and len(r) > 2), v)
+        stage(f'making the {label.replace("fps", " fps")} game data from your game files')
+        sys.path.insert(0, str(REPO / 'dm/tools'))
+        import romfs_rows
+        try: made = romfs_rows.make(g.dir / rows[v], str(romfs), vout / 'romfs', vout / 'romfs-orig')   # the originals: what a mod's copy of a file is merged against at a start
+        except (romfs_rows.Error, OSError) as e:
+            print(f'[YELLOW] variant {v} not offered: its game data rows do not apply to these game files: {e}', flush=True)
+            shutil.rmtree(vout / 'romfs', ignore_errors=True); shutil.rmtree(vout / 'romfs-orig', ignore_errors=True); continue
+        print(f'  variant {v}: {len(made)} game files made from yours ({", ".join(made)})', flush=True)
+        out_rows.append((v, f'{v}/romfs'))
+    return out_rows
+# PEANUTS end
 
 
 def work_dir(out, app):
@@ -1011,6 +1319,81 @@ def place_cheats(g, out):
     if files: print(f'cheats: {", ".join(f.name for f in files)} into {d}')
 
 
+# PEANUTS begin: N30 — the pack's checksums (checksums.tsv), so the launcher detects a pack that changed after Prepare before the game runs
+CHECKSUMS = 'checksums.tsv'
+
+
+def sha256_file(f):
+    h = hashlib.sha256()
+    with open(f, 'rb') as fh:
+        for b in iter(lambda: fh.read(1 << 20), b''): h.update(b)
+    return h.hexdigest()
+
+
+def pack_files(out):
+    """Every file of the pack, for checksums.tsv: the pack step's own output (the modules and their tables, the keys, the manifests, the shader library, the overlays,
+    the cheats, the rewrite's logs). Skips the manifest itself, the .partial files a rename goes through, and the rewrite's transient folders (.rewrite-<module>,
+    .nup-src), which are not the pack while a step runs"""
+    out = Path(out)
+    for f in sorted(out.rglob('*')):
+        if not f.is_file(): continue
+        rel = f.relative_to(out)
+        if any(p == '.nup-src' or p.startswith('.rewrite-') for p in rel.parts[:-1]): continue
+        if rel.name == CHECKSUMS or rel.name.endswith('.partial'): continue
+        yield f
+
+
+def write_checksums(out):
+    """checksums.tsv (relpath, sha256, size — one line per pack_files entry), by rename like pack.tsv: the pack step's last word on what Prepare wrote"""
+    out = Path(out)
+    stage('checksumming the pack')
+    tmp = out / (CHECKSUMS + '.partial')
+    rows = []
+    for f in pack_files(out):
+        rel = f.relative_to(out).as_posix()
+        rows.append(f'{rel}\t{sha256_file(f)}\t{f.stat().st_size}\n')
+    write_lf(tmp, '# relpath\tsha256\tsize\n' + ''.join(rows))
+    os.replace(tmp, out / CHECKSUMS)
+
+
+def refresh_manifest(out):
+    """checksums.tsv up to date with what is really in the pack: the --code-only step updates a pack in place (swap_in's renames, the rewrite's logs), and the
+    manifest must go on saying what is there. Every listed file is stat'd; the ones whose size changed or that are newer than the manifest are hashed again, the
+    files that are new are listed, the entries of the ones gone are dropped. A file older than the manifest at its listed size is taken as it is (the pack step
+    wrote it, nothing has touched it since). No manifest (a pack from before checksums): nothing to do — the pack step writes it at the end"""
+    out = Path(out)
+    man = out / CHECKSUMS
+    if not man.is_file(): return
+    man_at = man.stat().st_mtime_ns
+    head, rows, order = [], {}, []
+    for l in man.read_text(encoding='utf-8').splitlines():
+        if l.startswith('#'): head.append(l)
+        elif l.strip():
+            rel = l.split('\t')[0]
+            rows[rel] = l; order.append(rel)
+    listed = set()
+    new_order = []
+    for rel in order:
+        if rel.startswith('/') or '..' in Path(rel).parts: new_order.append(rel); continue   # a line that leaves the pack: kept as it is, the launcher's check refuses the manifest (PackIntegrity)
+        f = out / rel
+        if not f.is_file(): continue   # gone: its entry goes (a rewrite dropped it, or something did)
+        listed.add(rel)
+        st = f.stat()
+        parts = rows[rel].split('\t')
+        if len(parts) == 3 and parts[2] == str(st.st_size) and st.st_mtime_ns <= man_at: new_order.append(rel); continue   # as it was listed
+        rows[rel] = f'{rel}\t{sha256_file(f)}\t{st.st_size}'
+        new_order.append(rel)
+    for f in pack_files(out):   # the files that are new since the manifest
+        rel = f.relative_to(out).as_posix()
+        if rel in listed: continue
+        rows[rel] = f'{rel}\t{sha256_file(f)}\t{f.stat().st_size}'
+        new_order.append(rel)
+    tmp = out / (CHECKSUMS + '.partial')
+    write_lf(tmp, ''.join(l + '\n' for l in head + [rows[r] for r in new_order]))
+    os.replace(tmp, man)
+# PEANUTS end
+
+
 def main():
     ap = argparse.ArgumentParser(description='Pack a dumped game for the Android launcher: its code modules rewritten with --target android, no RomFS')
     ap.add_argument('game', type=Path, help='the game folder (base/exefs, base/romfs or an update\'s romfs, updates/<version>/, dlc/), or a .nup file')
@@ -1036,6 +1419,8 @@ def main():
                      help='a mod\'s exefs/NAME as that module\'s source, replacing the dump\'s own file or adding a module the dump does not have; repeatable')
     ap.add_argument('--mod-patches', action='append', default=[], metavar='NAME=DIR',
                      help='a mod\'s exefs_patches/NAME directory, applied (dm/tools/patch_ips.py) to NAME\'s image before the rewrite; repeatable')
+    ap.add_argument('--mod-nro', action='append', default=[], metavar='PATH',
+                     help="an NRO a mod's code loads at run time (a Cobalt or Skyline plugin): rewritten and listed in nro.tsv like the game's own; repeatable")
     # PEANUTS end
     a = ap.parse_args()
     if WINDOWS:
@@ -1137,7 +1522,7 @@ def main():
         print(f'{app:016X} {g.get("name", "?")} version {ver}: {vdir}', flush=True)
         for m, known in unregistered(g, ids).items(): print(f'[RED] {m} build {ids[m]} is none of the profile\'s builds ({", ".join(known)}): build-gated cuts do not apply')
         if a.keep_code:
-            stage('checking the rewritten code')
+            stage('checking the converted code')  # PEANUTS: build text in the player's words (0.1.8)
             # each module needs its rewritten code and, written last by the rewrite, its key: a module without the key is a rewrite that did not finish (or one from before keys)
             gaps = [f'{m} ({" and ".join(f for f in (f"{m}.patched.bin", f"{m}.android.key") if not (out / f).is_file())} missing)'
                     for m in mods if not (out / f'{m}.patched.bin').is_file() or not (out / f'{m}.android.key').is_file()]
@@ -1147,20 +1532,28 @@ def main():
         else:
             work = folder.parent / f'{app:016X}-work'
             nros = collect_nros(exe, romfs, work, a.in_process)
+            modnros, modnro_rows = mod_nros(a.mod_nro)   # PEANUTS: NROs from mods
+            nros = nros | modnros
             try:
                 rewrite(sys.executable, srcs | nros, out, max(1, a.j), g, a.in_process, xmod_files)   # PEANUTS: xmod_files
-                rewrite_variants(sys.executable, srcs, out, g, a.in_process)   # game.tsv variant rows (a native 4:3 mod) into <pack>/<variant>/
+                for _m, _src in (srcs | nros).items():   # PEANUTS: what each module was made from, for the next build's rewrite_reuse.keep (issue #120)
+                    if _m not in (xmod_files or {}): pn_reuse().record(_m, _src, out, g, REWRITER)
+                rewrite_variants(sys.executable, srcs, out, g, a.in_process, set(mod_exefs) | set(patched), xmod_files)   # game.tsv variant rows (a native 4:3 mod) into <pack>/<variant>/; PEANUTS: none of a mod's modules
             finally: shutil.rmtree(out / '.nup-src', ignore_errors=True)   # the module copies a NUP game's rewrite read (rewriter_src)
-            place_nros(work / 'android-nro' if nros else None, out)
-        if a.code_only: print(f'done: the modules in {out} (--code-only: pack.tsv and the shaders unchanged)'); return
+            place_nros(work / 'android-nro' if nros.keys() - modnros.keys() else None, out, modnro_rows)   # PEANUTS: modnro_rows
+        if a.code_only:
+            refresh_manifest(out)   # PEANUTS (N30): the rewrite updated the pack in place; checksums.tsv follows the files that changed
+            print(f'done: the modules in {out} (--code-only: pack.tsv and the shaders unchanged)'); return
         if a.keep_code:
             coll = collected_nros(folder.parent / f'{app:016X}-work')   # the collected NROs the keys were made from, when this machine collected them
-            upgrade_keys(srcs | {n: coll / f'{n}.nro' for n in pack_nros(out) if coll and (coll / f'{n}.nro').is_file()}, out, g, xmod_files)   # PEANUTS: xmod_files. Before the copy below replaces the game.tsv an earlier key was made with (a rewrite run did it in rewrite)
+            upgrade_keys(srcs | {n: coll / f'{n}.nro' for n in pack_nros(out) if coll and (coll / f'{n}.nro').is_file()} | mod_nros(a.mod_nro)[0], out, g, xmod_files)   # PEANUTS: | the mods' NROs   # PEANUTS: xmod_files. Before the copy below replaces the game.tsv an earlier key was made with (a rewrite run did it in rewrite)
         shutil.copyfile(g.dir / 'game.tsv', out / 'game.tsv')
         place_cheats(g, out)
-        # a program n > 0 splits program 0's RomFS (its conorig) and the add-ons with its own main: its own RomFS holds no shaders (Wonder's program 1: one text file)
-        shaders = None if a.no_shaders else pack_shaders(a, g, work, out, vdir, (conorig, exe) if a.program else (romfs, exe), list(dlc.values()) if a.program else ())
+        # PEANUTS(upstream-candidate): pass DLC RomFS directories for program 0 as well as program n > 0 (e.g. Snowdrop DLC .sdfdata shader slices)
+        guest_vk = verified_guest_bank(g, out, ids.get('main'))  # PEANUTS: verify before omitting the NVN translation.
+        shaders = None if guest_vk or a.no_shaders else pack_shaders(a, g, work, out, vdir, (conorig, exe) if a.program else (romfs, exe), list(dlc.values()))
         scenes = scene_overlays(g, romfs, out)
+        ready = variant_overlays(g, romfs, out, ids)   # PEANUTS: complete variants and their game data (pack.tsv variant rows)
         top = folder.parent if pack_dump.nup.is_nup(folder) else folder   # a NUP file's paths are `<name>.nup:<package>/...`, relative to its folder
         rel = lambda p: p.relative_to(top).as_posix()
         rows = [('format', str(FORMAT)), ('title_id', f'{app:016X}'), ('name', g.get('name', '')), ('version', str(ver)), ('target', 'android'),
@@ -1170,11 +1563,12 @@ def main():
                 *[('aoc', f'{pack_dump.dlc_index(tid, app)}\t{rel(p)}') for tid, p in sorted(dlc.items())],
                 # program n > 0: which program it is, the application (its save and add-ons), and each program index's RomFS (DM_ROMFS_PROGRAM_<i>: 0 is the game's, "conorig")
                 *([('program', str(a.program)), ('application', f'{app0:016X}'), ('romfs_program', f'0\t{rel(conorig)}'), ('romfs_program', f'{a.program}\t{rel(romfs)}')] if a.program else []),
-                *([('shaders', shaders.relative_to(out).as_posix())] if shaders else []), *[('scene_res', f'{n}\t{p}') for n, p in scenes], ('packer', commit()), *([('made_by', a.made_by)] if a.made_by else [])]
-        stage('writing the pack\'s list of files')
+                *([('shaders', shaders.relative_to(out).as_posix())] if shaders else []), *[('scene_res', f'{n}\t{p}') for n, p in scenes], *[('variant', f'{v}\t{p}') for v, p in ready], ('packer', commit()), *([('made_by', a.made_by)] if a.made_by else [])]   # PEANUTS: variant rows
+        stage('listing the build\'s files')
         tmp = out / 'pack.tsv.partial'
         write_lf(tmp, ''.join(f'{k}\t{v}\n' for k, v in rows)); os.replace(tmp, out / 'pack.tsv')
         size = sum(f.stat().st_size for f in out.rglob('*') if f.is_file())
+        write_checksums(out)   # PEANUTS (N30): the pack's last word — checksums.tsv, what Prepare wrote, file by file
     except (Error, pack_dump.Error) as e: sys.exit(f'[RED] {e}')
     print(f'done: {out} ({size / 2**20:.1f} MiB); RomFS {rel(romfs)} and {len(dlc)} DLC stay in the game folder')
 

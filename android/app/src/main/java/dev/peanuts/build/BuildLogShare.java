@@ -164,14 +164,13 @@ public final class BuildLogShare {
             w.add(new File(b, t + "-work"));
             where.add("a build folder: " + b);
         }
-        // a .nup the build imported beside the game (<game folder>/<name>/<name>.nup) before any of the above knew it: one level of the game folder
-        String gd = dev.peanuts.PeanutsPrefs.gameDir(c);
-        if (gd != null) {
+        // a .nup the build imported beside the game (<game folder>/<name>/<name>.nup) before any of the above knew it: one level of each game folder
+        for (String gd : dev.peanuts.PeanutsPrefs.gameDirs(c)) {
             File root = new File(gd);
             w.add(new File(root, t + "-work"));
             File[] sub = root.listFiles(File::isDirectory);
             if (sub != null) for (File s : sub) { File x = new File(s, t + "-work"); if (x.isDirectory()) w.add(x); }
-            where.add("the game folder and its folders: " + gd);
+            where.add("a game folder and its folders: " + gd);
         }
         return new ArrayList<>(w);
     }
@@ -276,6 +275,11 @@ public final class BuildLogShare {
         s.line("Peanuts Native build log of " + name + " (" + t + ")");
         s.kv("made", BuildLogBundle.time(now));
         s.line("Attach this .zip to the issue as it is. It holds logs and this summary only: no keys, game files, saves or packs.");
+        String logText = BuildLog.tail(log, 256 << 10);
+        for (BuildLogBundle.Job j : jobs) {   // the first failed job's error first: its id, step and technical line, before the app and the phone
+            String json = BuildLogBundle.head(j.file, 1 << 20);
+            if (json != null && "failed".equals(BuildLogBundle.field(json, "state"))) { BuildLogBundle.errorBlock(s, json, logText); break; }
+        }
 
         s.head("App");
         s.kv("package", c.getPackageName());
@@ -368,8 +372,8 @@ public final class BuildLogShare {
         s.kv("plan", BuildMemory.plan(ram, avail, memLevel, Upstream.cpuWorkers()).why);
 
         s.head("Free space");
-        free(s, "game folder", dev.peanuts.PeanutsPrefs.gameDir(c));
-        free(s, "build folder", dev.peanuts.PeanutsPrefs.buildDir(c));
+        for (String d : dev.peanuts.PeanutsPrefs.gameDirs(c)) free(s, "game folder", d);
+        for (String d : dev.peanuts.PeanutsPrefs.buildDirs(c)) free(s, "build folder", d);
         File ext = c.getExternalFilesDir(null);
         free(s, "app storage", ext == null ? null : ext.getPath());
         free(s, "app private storage", c.getFilesDir().getPath());
@@ -406,12 +410,63 @@ public final class BuildLogShare {
         return t != null && (BuildLog.file(dir(c), t).isFile() || BuildLog.older(dir(c), t).isFile());
     }
 
-    /** The newest build log's game and the time it changed, or null */
-    public static Object[] newest(Context c) {
-        String t = BuildLog.newest(dir(c));
+    /** What Share log's choice tells of a game's builds ({@link #found}): the end of its build log, and its newest job (job.json) */
+    public static final class Found {
+        public String titleId;
+        /** The build log's last 64 KB (its newest run is there), null without a build log */
+        public String log;
+        public long logChanged;
+        /** A job folder of the game is there (its .zip has its logs); the facts of the newest job.json, when one can be read */
+        public boolean job;
+        public String jobState, jobStep;
+        public long jobCreated, jobUpdated;
+    }
+
+    /**
+     * The game's build log and jobs, as {@link #make} would find them, for Share log's choice; null when there is neither (the .zip would have nothing of a
+     * build). titleId null: the game whose build changed last (its build log, or the Prepare card's job when that is newer)
+     */
+    public static Found found(Context c, String titleId) {
+        String t = titleId != null ? BuildLog.title(titleId) : newestTitle(c);
         if (t == null) return null;
-        File f = BuildLog.file(dir(c), t);
-        String text = BuildLog.tail(f, 64 << 10);
-        return new Object[] {t, f.lastModified(), BuildLog.lastEnd(text), BuildLog.lastStart(text)};
+        Found f = new Found();
+        f.titleId = t;
+        File log = BuildLog.file(dir(c), t), older = BuildLog.older(dir(c), t);
+        File use = log.isFile() ? log : older.isFile() ? older : null;
+        if (use != null) { f.log = BuildLog.tail(use, 64 << 10); f.logChanged = use.lastModified(); }
+        long best = -1;
+        for (BuildLogBundle.Job j : BuildLogBundle.jobs(t, workDirs(c, t, new ArrayList<>()), jobFiles(c))) {
+            f.job = true;
+            String json = BuildLogBundle.head(j.file, 1 << 20);
+            if (json == null) continue;
+            try {
+                JSONObject o = new JSONObject(json);
+                long u = Math.max(o.optLong("updated"), o.optLong("created"));
+                if (u <= best) continue;
+                best = u;
+                f.jobState = o.optString("state");
+                f.jobStep = o.optString("step");
+                f.jobCreated = o.optLong("created");
+                f.jobUpdated = o.optLong("updated");
+            } catch (org.json.JSONException e) { /* its logs still go into the .zip */ }
+        }
+        return f.log == null && !f.job ? null : f;
+    }
+
+    /** The game whose build changed last: the newest build log's, or the Prepare card's job's when it changed after it */
+    private static String newestTitle(Context c) {
+        String t = BuildLog.newest(dir(c));
+        long at = t == null ? -1 : BuildLog.file(dir(c), t).lastModified();
+        for (File jf : jobFiles(c)) {
+            String json = BuildLogBundle.head(jf, 1 << 20);
+            if (json == null) continue;
+            try {
+                JSONObject o = new JSONObject(json);
+                String id = BuildLog.title(o.optString("title_id"));
+                long u = Math.max(o.optLong("updated"), o.optLong("created"));
+                if (id != null && u > at) { t = id; at = u; }
+            } catch (org.json.JSONException e) { /* not a job to name */ }
+        }
+        return t;
     }
 }

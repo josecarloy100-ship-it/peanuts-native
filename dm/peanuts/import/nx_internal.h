@@ -24,6 +24,7 @@ typedef struct NxKeys {
 } NxKeys;
 extern NxKeys nx_keys;
 int nx_hex(const char *s, uint8_t *out, size_t n);       // exactly 2n hex digits → bytes; 0 ok
+int nx_hex_prefix(const char *s, uint8_t out[16]);       // the 32 hex digits a name starts with (an NCA id) → bytes; 0 ok
 
 // ---- containers
 typedef struct NxEntry { char name[0x100]; uint64_t off, size; } NxEntry;   // off: in the file
@@ -51,6 +52,16 @@ typedef struct NxCompEntry { uint64_t virt, end, phys; uint32_t psize; uint8_t t
 typedef struct NxCompCache { const struct NxComp *comp; uint8_t *out, *in; size_t outcap, incap; uint32_t cached; } NxCompCache;
 typedef struct NxComp { NxCompEntry *e; uint32_t n; uint64_t total, table_off; NxCompCache cache; int shared; /* nx_sec_share */ } NxComp;
 void nx_comp_cache_free(NxCompCache *c);
+// A check of a section's raw bytes against the hash layers its NCA carries (nx_verify.c, set by nx_sec_verify; the importer only, the run-time reader never
+// sets one): read() is called after every nx_sec_read_raw of the section with the bytes read, from any thread, and fails (-1 with the reason) when they do
+// not match; free() when the NCA is closed. note() is set only by a lenient (Force Build) check: it is called, with the message the check would have made
+// the error, each time a block that does not match is kept — the importer writes it into its sidecar report (force_note)
+typedef struct NxCheck {
+    int (*read)(struct NxCheck *k, struct NxNca *n, int sec, uint64_t off, const uint8_t *buf, size_t len);
+    void (*free)(struct NxCheck *k);
+    void (*note)(void *user, const char *what, const char *why);
+    void *note_user;
+} NxCheck;
 typedef struct NxSection {
     int present, fs_type /* NX_FS_ROMFS 0, NX_FS_PFS0 1 */, hash_type, crypt_type /* 1 none 2 xts 3 ctr 4 bktr */;
     uint64_t off, size;          // in the NCA
@@ -60,15 +71,31 @@ typedef struct NxSection {
     int compressed;              // the header has a compression table (loaded on the first read: for a BKTR section it lives in the patched bytes)
     NxComp *comp;
     NxSparse *sparse;            // PEANUTS: the sparse layer's table (nx_nca_open), below everything else
+    NxCheck *check;              // not NULL: every raw read is checked against the section's hash layers (nx_sec_verify)
 } NxSection;
+// An NCA whose bytes come from somewhere else than a plain file (an NCZ, nx_ncz.c): the reader asks it instead of reading fd. Set only by the importer
+// (nximport.c); the run-time reader's copy of this file never has one.
+typedef struct NxStore {
+    uint64_t size;   // the NCA's size
+    // the NCA's bytes [off, off + len) as the original NCA holds them (encrypted where it was): 0 ok
+    int (*raw)(struct NxStore *s, uint64_t off, void *buf, size_t len);
+    // the same range decrypted with AES-CTR key key and counter template tmpl (the counter of position off), when the store holds it so: 1 done,
+    // 0 not held so (the reader then decrypts the raw bytes itself), -1 an error
+    int (*plain)(struct NxStore *s, const uint8_t key[16], const uint8_t tmpl[16], uint64_t off, void *buf, size_t len);
+    // where a read ending at or after off can end without splitting the store's unit (a compressed block), else off
+    uint64_t (*unit_end)(struct NxStore *s, uint64_t off);
+} NxStore;
 typedef struct NxNca {
     int fd; uint64_t base_off, size; char id[0x41];
     uint8_t hdr[0xC00];
     uint64_t title_id; int content_type /* 0 program 1 meta 2 control 3 manual 4 data 5 public data */, key_gen, has_rights;
-    NxAes key; int key_ok; char key_why[160];
+    NxAes key; uint8_t key_raw[16]; int key_ok; char key_why[160];
     NxSection sec[4];
+    NxStore *store;              // not NULL: the NCA's bytes come from it (nx_nca_open_store), fd and base_off are unused
 } NxNca;
 int nx_nca_open(NxNca *n, const NxContainer *c, const NxEntry *e);
+// the same for an NCA whose bytes a store gives (the store outlives the NCA; nx_nca_close does not close it)
+int nx_nca_open_store(NxNca *n, const NxContainer *c, const NxEntry *e, NxStore *store);
 void nx_nca_close(NxNca *n);
 int nx_nca_find_section(const NxNca *n, int fs_type);   // the first section of that type (an ExeFS is the lowest PFS0), -1 none
 int nx_nca_set_base(NxNca *patch, int sec, NxNca *base, int base_sec);   // a BKTR section's base RomFS section; loads the tables
@@ -77,6 +104,20 @@ int nx_nca_set_base(NxNca *patch, int sec, NxNca *base, int base_sec);   // a BK
 int nx_sec_read(NxNca *n, int sec, uint64_t off, void *buf, size_t len);
 int nx_sec_read_tc(NxNca *n, int sec, uint64_t off, void *buf, size_t len, NxCompCache *cache);   // the same with a caller's (thread's) scratch; needs nx_sec_prepare first
 int nx_sec_read_raw(NxNca *n, int sec, uint64_t off, void *buf, size_t len);   // the same without the decompression (the bytes the hash layer covers)
+int nx_sec_read_unchecked(NxNca *n, int sec, uint64_t off, void *buf, size_t len);   // nx_sec_read_raw without the section's own check (the check's reads)
+// The section's hash layers (nx_verify.c, the importer only): the fs header against its SHA-256 in the NCA header, then a RomFS's IVFC levels or a PFS0's hash
+// table, each block of a level against its hash one level up, from the master hash in the fs header down. From then on every raw read of the data level is
+// checked against them as it is read (NxCheck); each block once. what names the file in the messages ("<file>: the update v131072"). 0 ok, also for a section
+// that has no hash layers this reader knows (nothing is checked then); -1 when a level does not match or cannot be read: the file is damaged or incomplete.
+// A patch (BKTR) section is set up after nx_nca_set_base: its levels are read through the patched image.
+// lenient (Force Build): a check that does not match is named through nx_err and the section is NOT marked checked, so the reads keep going and the build
+// finishes; the bytes that did not match stay unmarked. Structural damage (a level that cannot be read, a table outside the section) is still fatal.
+int nx_sec_verify_lenient(NxNca *n, int sec, const char *what, int lenient);
+static inline int nx_sec_verify(NxNca *n, int sec, const char *what) { return nx_sec_verify_lenient(n, sec, what, 0); }
+// The importer's sidecar report hook (nximport.c's force_note): a lenient check calls it, with the message the error would have been, each time it keeps a
+// mismatch. Set once before the import's reads (nximport.c sets it when force_build), NULL to stop
+void nx_sec_set_note(void (*note)(void *, const char *, const char *), void *user);
+void nx_sec_check_count(const NxNca *n, int sec, uint64_t *checked, uint64_t *blocks);   // data blocks checked so far, of how many (0, 0: no check)
 // Loads a compressed section's table now (it is otherwise loaded on the first read, which is not thread-safe). 0 ok; a plain section: nothing to do.
 int nx_sec_prepare(NxNca *n, int sec);
 // A run-time reader's cache of decoded LZ4 entries: one for the process, shared by every section that asked for it and by every thread (8 shards, each with its
@@ -89,6 +130,7 @@ int nx_sec_share(NxNca *n, int sec);
 #ifdef NX_TEST_HOOKS   // the tests only (defined for the test programs in CMakeLists.txt): not in the importer's library nor in the host
 void nx_shcache_budget(size_t bytes);   // another size (entries held beyond it go as their shards are next written)
 void nx_shcache_stats(uint64_t *hits, uint64_t *misses, uint64_t *held, uint64_t *entries);   // any pointer may be NULL
+void nx_ncz_test_unlinked_refuses(int on);   // a solid NCZ's body file behaves as on storage that refuses writes to a file unlinked while open (issue #829)
 #endif
 // Chunking a read of [off, want_end) of a section (want_end <= limit): an end at or after want_end that does not split an LZ4 entry when one can be found
 // before limit (so parallel readers never decompress one entry twice), else want_end. A plain section: want_end.
@@ -119,9 +161,29 @@ long nx_lz4_decompress(const uint8_t *src, size_t slen, uint8_t *dst, size_t dle
 typedef struct NxTitle {
     uint64_t title_id, app_id; int kind /* 0 base 1 update 2 dlc */; uint32_t version;
     char program[33], control[33], data[33];   // NCA ids (hex, "" none)
+    uint8_t program_sha[32], control_sha[32], data_sha[32];   // their SHA-256 as the CNMT records it (the whole NCA's)
+    uint64_t program_size, control_size, data_size;           // and their sizes
     const NxContainer *c; const NxEntry *meta;
     char name[256], publisher[256];
 } NxTitle;
 int nx_container_titles(NxContainer *c, NxTitle **out, int *count);   // every CNMT in the container (malloc'd array)
 int nx_title_control(const NxTitle *t, NxNca *control);               // opens the control NCA (-1 none)
+
+// ---- NCZ (nx_ncz.c, the importer only): an NCA compressed by nsz and its kin, the content of an NSZ or XCZ. The first 0x4000 bytes are the NCA's
+// own, the rest its decrypted body as zstd, solid (one stream) or in blocks; with the key and counter of every encrypted range, so the original NCA is
+// rebuilt byte for byte (the bytes encrypted again). A block NCZ is read where it is; a solid one is unpacked once into a temporary file first.
+typedef struct NxNcz NxNcz;
+int nx_ncz_open(NxNcz **out, const NxContainer *c, const NxEntry *e);   // reads and checks the tables; 0 ok
+void nx_ncz_close(NxNcz *z);                                            // also deletes its temporary file
+NxStore *nx_ncz_store(NxNcz *z);
+int nx_ncz_solid(const NxNcz *z);
+uint64_t nx_ncz_body(const NxNcz *z);       // the bytes of its body (what nx_ncz_prepare decompresses)
+int nx_ncz_keys(const NxNcz *z, const uint8_t key[16]);   // 1 when every encrypted range has this key
+// Solid: decompressed into a temporary file in tmp_dir (made when missing), which the store reads from then on. Block: every block read once. Either way
+// sha is the rebuilt NCA's SHA-256. tick(user, bytes) is called on this thread as the body goes by. 0 ok. tmp_dir NULL: a solid NCZ is only hashed (and
+// cannot be read afterwards)
+int nx_ncz_prepare(NxNcz *z, const char *tmp_dir, uint8_t sha[32], void (*tick)(void *user, uint64_t bytes), void *user);
+void nx_ncz_thread_done(void);              // frees this thread's block cache (the writer's threads free theirs when they end)
+// Stop (nximport_cancel): the long loops look at it and fail with "the import was stopped"
+extern _Atomic int nx_stop;
 #endif

@@ -16,7 +16,7 @@ registered cuts. Unreal Engine 3 (Batman: Arkham Knight) inlines the constructor
 Usage on its own: ue_malloc.py <module>... (what the chain finds in each)"""
 import re, struct, sys, os
 
-LAYOUTS = {19: 'Unreal Engine 4.26 / 4.27', 22: 'Unreal Engine 5', 26: 'Unreal Engine 5.6'}   # the getter's slot → the slot layouts of hle_uemalloc.c
+LAYOUTS = {17: 'Unreal Engine 4.20', 19: 'Unreal Engine 4.26 / 4.27', 22: 'Unreal Engine 5', 26: 'Unreal Engine 5.6'}   # PEANUTS(upstream-candidate): slot 17 (UE 4.20); the getter's slot → the slot layouts of hle_uemalloc.c
 NAME = 'Binned3'.encode('utf-16-le') + b'\0\0'
 RET, NOP = 0xD65F03C0, 0xD503201F
 
@@ -99,8 +99,10 @@ def find(img, text_end, ro_off, data_off):
         if start not in dtors: ctors.add(start)
     if len(ctors) != 1: return None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: {len(ctors)} constructors (' + ', '.join(f'{x:#x}' for x in sorted(ctors)) + ')'
     c = ctors.pop()
-    if len(bl.get(c, [])) != 1 or b.get(c): return None, None, None, f'[RED] FMallocBinned3 constructor at {c:#x}: {len(bl.get(c, []))} calls and {len(b.get(c, []))} jumps, not one call'
-    return bl[c][0], vt, slot, f'FMallocBinned3 ({LAYOUTS[slot]}): its constructor at {c:#x}, called at {bl[c][0]:#x}; its vtable {vt:#x}, the name getter slot {slot}'
+    calls = tuple(bl.get(c, ()))   # PEANUTS: every call of the constructor (DRAGON BALL: Sparking! ZERO calls it more than once, #290)
+    if not calls or b.get(c): return None, None, None, f'[RED] FMallocBinned3 constructor at {c:#x}: {len(calls)} calls and {len(b.get(c, []))} jumps'
+    called = ', '.join(f'{a:#x}' for a in calls)
+    return calls, vt, slot, f'FMallocBinned3 ({LAYOUTS[slot]}): its constructor at {c:#x}, called at {called}; its vtable {vt:#x}, the name getter slot {slot}'
 
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

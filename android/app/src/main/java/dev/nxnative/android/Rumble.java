@@ -28,11 +28,14 @@ import java.util.concurrent.TimeUnit;
 final class Rumble {
     private final Vibrator phone;
     private final Map<Integer, Vibrator> byPlayer = new HashMap<>();   // under this
-    private final VibrationAttributes attrs = new VibrationAttributes.Builder().setUsage(VibrationAttributes.USAGE_MEDIA).build();
+    private final VibrationAttributes attrs = android.os.Build.VERSION.SDK_INT >= 33 ? new VibrationAttributes.Builder().setUsage(VibrationAttributes.USAGE_MEDIA).build() : null;   // PEANUTS: Android 12 (API 33 class; null below)
     private static final int TICK_MS = 40, STEP = 6;   // the envelope's rate, and the least amplitude change (of 255) worth a new vibration
+    private static final int COMP_DUR_MS = 40;         // PEANUTS (I79): a tick's composition as long as the envelope's tick
+    private final Map<Vibrator, Boolean> comp = new IdentityHashMap<>();   // PEANUTS (I79): per vibrator, whether its Composition primitives work (queried once, then remembered)
     private static final float DECAY = 0.6f;            // a tick's fall once the game goes quiet: about 0.2 s from full to off
-    /** Per vibrator (players can share the phone's): the value now, the peak since the last tick, the level sent (0..1, under this) */
-    private static final class Env { float now, peak, out; int amp; }
+    /** Per vibrator (only player 1 falls back to the phone's): the value now, the peak since the last tick, the level sent (0..1, under this) */   // PEANUTS(upstream-candidate)
+    private static final class Env { float now, peak, out; int amp; long sentAt; }   // PEANUTS(upstream-candidate)
+    private static final long RENEW_NS = 1_000_000_000L;   // PEANUTS(upstream-candidate): renew 2 s one-shot every 1 s while a steady rumble holds
     private final Map<Vibrator, Env> env = new IdentityHashMap<>();
     private ScheduledExecutorService ticker;
     private volatile boolean muted;   // the in-game panel's Rumble off (mute): the game's changes are dropped until it is on again
@@ -51,14 +54,14 @@ final class Rumble {
         return true;
     }
 
-    /** A controller has a player (after its first key, or when connected): its own vibrator, else the phone's */
+    /** A controller has a player (after its first key, or when connected): its own vibrator, else the phone's (player 1 only, never dual-vibrating phone + controller) */   // PEANUTS(upstream-candidate)
     void route(int device) {
         int p = Native.devicePlayer(device);
         InputDevice d = InputDevice.getDevice(device);
         if (p < 0 || d == null) return;
         VibratorManager vm = d.getVibratorManager();
         int[] ids = vm.getVibratorIds();
-        Vibrator v = ids.length > 0 ? vm.getDefaultVibrator() : phone;
+        Vibrator v = ids.length > 0 ? vm.getDefaultVibrator() : (p == 0 ? phone : null);   // PEANUTS(upstream-candidate)
         if (set(p, v)) Native.note("rumble: player " + (p + 1) + " (" + d.getName() + ") on " + (v == null ? "no vibrator" : ids.length > 0 ? "the controller's vibrator" : "the phone's vibrator"));
     }
 
@@ -73,7 +76,12 @@ final class Rumble {
     /** A player's vibrator; true when it changed */
     private boolean set(int player, Vibrator v) {
         Vibrator was;
-        synchronized (this) { was = byPlayer.get(player); if (was == v && byPlayer.containsKey(player)) return false; byPlayer.put(player, v); }
+        synchronized (this) {   // PEANUTS(upstream-candidate): drop stale envelope when a vibrator is unmapped
+            was = byPlayer.get(player);
+            if (was == v && byPlayer.containsKey(player)) return false;
+            byPlayer.put(player, v);
+            if (was != null && !byPlayer.containsValue(was)) env.remove(was);
+        }
         if (was != null) was.cancel();
         Native.rumbleRoute(player, v != null);
         return true;
@@ -99,6 +107,7 @@ final class Rumble {
     /** Every TICK_MS: each vibrator to its envelope (the peak since the last tick, else the level easing off) */
     private void tick() {
         Map<Vibrator, Integer> send = new IdentityHashMap<>();
+        long nowNs = System.nanoTime();   // PEANUTS(upstream-candidate)
         synchronized (this) {
             for (Map.Entry<Vibrator, Env> m : env.entrySet()) {
                 Env e = m.getValue();
@@ -106,19 +115,45 @@ final class Rumble {
                 e.out = Math.max(target, e.out * DECAY);
                 if (e.out < 0.02f) e.out = 0;
                 int amp = e.out <= 0 ? 0 : Math.max(1, Math.min(255, Math.round(255 * (float)Math.sqrt(e.out))));
-                if (amp == e.amp || (amp != 0 && e.amp != 0 && Math.abs(amp - e.amp) < STEP)) continue;
-                e.amp = amp; send.put(m.getKey(), amp);
+                boolean renew = amp != 0 && e.amp != 0 && nowNs - e.sentAt >= RENEW_NS;   // PEANUTS(upstream-candidate)
+                if (!renew && (amp == e.amp || (amp != 0 && e.amp != 0 && Math.abs(amp - e.amp) < STEP))) continue;   // PEANUTS(upstream-candidate)
+                e.amp = amp; e.sentAt = nowNs; send.put(m.getKey(), amp);   // PEANUTS(upstream-candidate)
             }
         }
         for (Map.Entry<Vibrator, Integer> m : send.entrySet()) {
-            if (m.getValue() == 0) m.getKey().cancel();
-            // One long step that repeats: held until the next change replaces it or cancel() stops it
-            else m.getKey().vibrate(VibrationEffect.createWaveform(new long[] {10_000}, new int[] {m.getValue()}, 0), attrs);
+            if (m.getValue() == 0) { m.getKey().cancel(); continue; }
+            // PEANUTS (I79) begin: Rumble HD — the fine rumble through Composition's primitives (a quick rise to the
+            // game's level, then a quick fall): the short, sharp peaks Bananza sends land as crisp taps instead of the
+            // motor's slow spin-up. The one-shot stays the fallback: the primitives need an API-31 vibrator and one
+            // that supports them (queried once per vibrator and remembered), and below that, or without them, the
+            // amplitude one-shot is what has always run. Finite (40 ms) so a missed renew can never leave a motor on
+            // PEANUTS end
+            VibrationEffect e = api31() && compOk(m.getKey())
+                    ? VibrationEffect.startComposition().addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE, m.getValue() / 255f, COMP_DUR_MS)
+                            .addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_FALL, m.getValue() / 255f, COMP_DUR_MS).compose()
+                    : VibrationEffect.createOneShot(2_000, m.getValue());   // Finite 2 s one-shot (non-repeating) so a missed cancel can never leave a motor stuck forever
+            // PEANUTS begin: Android 12: vibrate(effect, VibrationAttributes) is API 33; below it the vibrator's default usage
+            if (android.os.Build.VERSION.SDK_INT >= 33) m.getKey().vibrate(e, attrs);
+            else m.getKey().vibrate(e);
+            // PEANUTS end
         }
     }
 
     /** The in-game panel's Rumble switch while the game runs: off stops every vibrator at once; on takes the game's next change */
     void mute(boolean m) { muted = m; if (m) stopAll(); }
+
+    /** API 31+ has the Composition classes (Rumble HD, I79); below them the one-shot is all there is */   // PEANUTS
+    private static boolean api31() { return android.os.Build.VERSION.SDK_INT >= 31; }
+
+    /** PEANUTS (I79): whether this vibrator's Composition primitives work — asked once, then remembered per vibrator */
+    private boolean compOk(Vibrator v) {
+        synchronized (comp) { Boolean ok = comp.get(v); if (ok != null) return ok; }
+        boolean ok;
+        try { ok = v.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE, VibrationEffect.Composition.PRIMITIVE_QUICK_FALL); }
+        catch (Throwable t) { ok = false; }   // a vibrator without a manager, or a vendor that throws: the one-shot is the fallback
+        synchronized (comp) { comp.put(v, ok); }
+        return ok;
+    }
 
     /** The screen goes away or the game is suspended: every vibrator stops (the host sends the next change when the game rumbles again) */
     void stopAll() {

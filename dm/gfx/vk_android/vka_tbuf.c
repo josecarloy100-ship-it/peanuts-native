@@ -49,7 +49,7 @@ VkBufferView vka_tbuf_view(int id, int writes) {
     uint64_t max = V.props.limits.maxTexelBufferElements, n = t.elems < max ? t.elems : max;
     if (n < t.elems) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("buffer texture ID %d: %u elements, the device's texel buffers hold %llu: the rest reads as zero", id, t.elems, (unsigned long long)max); }
     VkDeviceSize range = (VkDeviceSize)n * t.f.bpb, off = 0; VkBuffer buf = VK_NULL_HANDLE;
-    if (vka_addr_run(t.addr, range, &buf, &off) < range) { not_placed(&t, "texel buffer"); return VK_NULL_HANDLE; }
+    if (vka_gpu_addr_run(t.addr, range, &buf, &off) < range) { not_placed(&t, "texel buffer"); return VK_NULL_HANDLE; }   // PEANUTS: resolve virtual pool texel buffers
     VkDeviceSize al = V.props.limits.minTexelBufferOffsetAlignment;
     if (al > 1 && off % al) {
         static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
@@ -118,7 +118,11 @@ static timg *img_make(const tb_t *t, int is2d) {   // (g_mu held)
         w = t->elems; h = 1;
         if (w > V.props.limits.maxImageDimension1D) { w = V.props.limits.maxImageDimension1D; VRED_ONCE("buffer texture of %u elements read as a 1D image: only its first %u (the device's 1D images)", t->elems, w); }
     }
-    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = t->f.vk != t->f.view ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = is2d ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_1D,
+    int mut = t->f.vk != t->f.view;   // PEANUTS: #503
+    VkFormat fls[2] = {t->f.vk, t->f.view};
+    VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2, .pViewFormats = fls};
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = mut && VKA_ENV("DM_VK_UBWC", 1) ? &fli : NULL,
+                            .flags = mut ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = is2d ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_1D,
                             .format = t->f.vk, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     timg x = {t->addr, t->bytes, 0, 0, t->elems, w, h, t->format, is2d, 0, 1, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -164,7 +168,7 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
     if (!x || (x->copied_frame == fr && !x->dirty)) { pthread_mutex_unlock(&g_mu); return; }
     uint64_t n = is2d ? t.elems : x->w, bytes = n * t.f.bpb;
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0;
-    if (vka_addr_run(t.addr, bytes, &buf, &off) < bytes) { pthread_mutex_unlock(&g_mu); not_placed(&t, "sampled image"); return; }
+    if (vka_gpu_addr_run(t.addr, bytes, &buf, &off) < bytes) { pthread_mutex_unlock(&g_mu); not_placed(&t, "sampled image"); return; }   // PEANUTS: resolve virtual pool texel buffers
     if (off % t.f.bpb) {
         pthread_mutex_unlock(&g_mu); static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
             VRED("buffer texture ID %d at %#llx: offset %#llx in its segment is not a multiple of its texel size (%u): not copied into its image", id, (unsigned long long)t.addr, (unsigned long long)off, t.f.bpb);
@@ -191,12 +195,12 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
                                          is2d ? "2D (16384-texel rows)" : "1D", id, t.elems, t.f.vk);
     pthread_mutex_unlock(&g_mu);
 }
-VkImageView vka_tbuf_image_view(int id, uint8_t dim) {
+VkImageView vka_tbuf_image_view(int id, uint8_t dim, VkFormat *actual) {   // PEANUTS
     tb_t t; int is2d;
     if (!shape(dim, &is2d) || !tb_of(id, &t)) return VK_NULL_HANDLE;
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d); VkImageView v = VK_NULL_HANDLE;
-    if (x && x->copied_frame) { x->last = vka_frame(); v = x->v; }
+    if (x && x->copied_frame) { x->last = vka_frame(); v = x->v; if (actual) *actual = t.f.view; }   // PEANUTS: img_make's VkImageViewCreateInfo::format
     pthread_mutex_unlock(&g_mu);
     return v;
 }

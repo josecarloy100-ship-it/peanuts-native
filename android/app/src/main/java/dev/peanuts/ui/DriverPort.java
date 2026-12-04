@@ -65,8 +65,29 @@ final class DriverPort {
         method("GpuDriver", "choice", Context.class, String.class, String.class).invoke(null, c, titleId, choice);
     }
 
+    /** A known bad build's line (GpuDriver.problemText, KnownDrivers), null for none */
+    static String problem(Context c, Driver d) throws ReflectiveOperationException {
+        return (String) method("GpuDriver", "problemText", Context.class, Class.forName(P + "GpuDriver$Info")).invoke(null, c, d.info);
+    }
+
     static String gameRecommendation(Context c, String titleId) throws ReflectiveOperationException {
         return (String) method("Prefs", "recommendedDriver", Context.class, String.class).invoke(null, c, titleId);
+    }
+
+    /** The driver matrix (I36): how the drivers ran for this game — "Best here: <driver> (<counts>)" from its record
+     *  (files/driver-matrix/<title ID>, DriverMatrix); "" when nothing ran yet or the record cannot be read */
+    static String gameBest(Context c, String titleId) {
+        try {
+            Class<?> recs = Class.forName(P + "DriverMatrix$Records");
+            Object f = method("DriverMatrix", "file", File.class, String.class).invoke(null, c.getFilesDir(), titleId);
+            Object r = method("DriverMatrix", "read", File.class).invoke(null, f);
+            String best = (String) method("DriverMatrix", "best", recs).invoke(null, r);
+            if (best == null || best.isEmpty()) return "";
+            String counts = (String) method("DriverMatrix", "counts", recs, String.class).invoke(null, r, best);
+            return "Best here: " + best + (counts.isEmpty() ? "" : " (" + counts + ")");
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return "";   // no record, no word
+        }
     }
 
     static String systemChoice() throws ReflectiveOperationException {

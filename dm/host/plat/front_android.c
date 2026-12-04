@@ -5,6 +5,7 @@
 #include "../front.h"
 #include "../android/input_android.h"
 #include "../../gfx/vk_android/vk_android.h"   // PEANUTS: prepare cold pipelines before guest entry
+#include "../../peanuts/peanuts_opt.h"   // PEANUTS: pn_alloc_tune (N17)
 #include <malloc.h>
 #include <stdatomic.h>
 void front_run(void (*guest)(void)) {
@@ -33,5 +34,6 @@ int main(int argc, char **argv);
 // whose code may compare or mask pointers as Horizon's untagged ones. The manifest says the same (allowNativeHeapPointerTagging), this covers a launcher without it
 __attribute__((visibility("default"))) int nxhost_main(int argc, char **argv) {
     if (!mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL, M_HEAP_TAGGING_LEVEL_NONE)) LOG("[RED] heap pointer tagging could not be turned off: guest code sees tagged pointers");
+    pn_alloc_tune();   // PEANUTS (N17): with PN_OPTS=alloc_tune, shape the allocator so freed memory goes back to the system sooner (peanuts_opt.c)
     return main(argc, argv);
 }

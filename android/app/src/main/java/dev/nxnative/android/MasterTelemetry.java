@@ -68,8 +68,12 @@ final class MasterTelemetry {
         writerThread = new HandlerThread("PeanutsTelemetry", Process.THREAD_PRIORITY_BACKGROUND);
         writerThread.start();
         writer = new Handler(writerThread.getLooper());
+        // PEANUTS: N25 — the session header carries what makes a log reproducible: the app's own version and commit
+        // (compare_master_logs.py reads them), the device model, next to the title and the Android facts.
         append("{\"type\":\"session_start\",\"title_id\":\"" + titleId + "\",\"sdk\":" + Build.VERSION.SDK_INT
-                + ",\"abi\":\"" + Build.SUPPORTED_ABIS[0] + "\",\"elapsed_ms\":" + startedAt + "}");
+                + ",\"abi\":\"" + Build.SUPPORTED_ABIS[0] + "\",\"elapsed_ms\":" + startedAt
+                + ",\"version\":\"" + BuildConfig.VERSION_NAME + "\",\"commit\":\"" + BuildConfig.NX_COMMIT
+                + "\",\"model\":\"" + Build.MODEL.replace("\"", "'") + "\"}");
     }
 
     /**
