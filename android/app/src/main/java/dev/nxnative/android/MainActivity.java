@@ -48,7 +48,6 @@ public final class MainActivity extends Activity {
 
     private final List<Game> games = new ArrayList<>();
     private LinearLayout gameBox;   // the game cards (refresh)
-    private View accessCard;
     private BananaBackgroundView bananas;   // the drifting bananas behind the screen
     private TextView poppedText;   // Settings › About: "Bananas Popped: n" (null when Settings is not shown)
     private Ui.Setting overlayRow, resRow, capRow, upsRow, sharpRow, drsRow, lsfgRow, gpuRow, updateRow, timeRow;
@@ -63,6 +62,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        Prefs.dropXboxSwap(this);   // PEANUTS: Xbox button label swap removed
         if (saved != null) settingsPage = saved.getBoolean("settings");
         if (saved != null && saved.getString("game_settings") != null)   // a fold or unfold makes the activity again: the game's settings page stays open
             for (Game g : Game.load(this)) if (g.gameDir.equals(saved.getString("game_settings"))) { settingsGame = g; break; }
@@ -74,10 +74,12 @@ public final class MainActivity extends Activity {
             bananas.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
             if (poppedText != null) poppedText.setText(poppedLine(n));
         });
+        dev.peanuts.ui.BottomScreen.onPop(this, () -> { long n = Prefs.addBananaPopped(this); if (poppedText != null) poppedText.setText(poppedLine(n)); });   // PEANUTS: a peanut popped on the bottom screen counts as these do (dev.peanuts.ui.BottomPanel; its own tick)
         setContentView(frame);
         PadFocus.watch(getWindow());   // a controller: the focus frame (PadFocus)
         build();
-        if (saved == null) { setIntent(gated(getIntent())); fromIntent(getIntent()); dev.peanuts.GameReturn.back(this, getIntent()); /* PEANUTS: Home made anew by the app's icon while a game runs (GameReturn) */ }   // start() reads no_pause from getIntent() too
+        if (!onHome()) dev.peanuts.ui.PagePlace.restore(saved, pageScroll());   // PEANUTS: made again (a fold, dark mode, Android ended the process): the page where it was (dev.peanuts.ui.PagePlace)
+        if (saved == null) { setIntent(gated(getIntent())); fromIntent(getIntent()); if (!dev.peanuts.GameReturn.back(this, getIntent())) dev.peanuts.users.WhoPlaysActivity.appOpened(this, getIntent()); /* PEANUTS: Home made anew by the app's icon while a game runs (GameReturn); else, opened by the icon, "Who's playing?" first with two users or more (dev.peanuts.users) */ }   // start() reads no_pause from getIntent() too
         GpuGl.probe(this, () -> { if (!isFinishing() && settingsGame != null) gameSettingsAgain(); });   // the GPU's name and, before any readiness check, the system driver's facts for the recommendations
         Updater.onStart(this);   // the release app: a newer release on GitHub opens the update popup (once per process start: not on a resume or a rotation)
         dev.peanuts.ctl.Ctl.attach(this);   // PEANUTS: control commands that waited for this screen run now (they come from dev.peanuts.ctl's own queue, never from this intent)
@@ -87,14 +89,17 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(out);
         out.putBoolean("settings", settingsPage);
         if (settingsGame != null) out.putString("game_settings", settingsGame.gameDir);
+        if (!onHome()) dev.peanuts.ui.PagePlace.save(out, pageScroll(), advancedOpen);   // PEANUTS: the page's scroll position and focused row (dev.peanuts.ui.PagePlace)
     }
 
     /** Rotation, a window resize: the same page again */
     @Override public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
         int y = settingsGame != null ? scrollY() : 0;
+        dev.peanuts.ui.PagePlace place = onHome() ? null : dev.peanuts.ui.PagePlace.of(pageScroll());   // PEANUTS: Settings and Advanced keep their place too, and every page its focused row (dev.peanuts.ui.PagePlace)
         build();
         if (settingsGame != null) scrollTo(y);
+        if (place != null) place.restore(pageScroll());   // PEANUTS
         if (resumed) { onResumeViews(); if (onHome()) Ondevice.resume(this); }
     }
 
@@ -107,12 +112,14 @@ public final class MainActivity extends Activity {
         advancedOpen = true;
         advancedTitleId = titleId;
         advancedName = name;
+        dev.peanuts.ui.PagePlace.cover(pageScroll());   // PEANUTS: where the page under Advanced is, for Back (dev.peanuts.ui.PagePlace)
         build();
     }
 
     private void closeAdvanced() {
         advancedOpen = false;
         build();
+        dev.peanuts.ui.PagePlace.uncover(pageScroll());   // PEANUTS: the page back where it was when Advanced opened
         if (resumed) onResumeViews();
     }
 
@@ -135,6 +142,11 @@ public final class MainActivity extends Activity {
         build();
         dev.peanuts.ui.Feel.page(pageRoot(), 0);   // PEANUTS: the page enters (not when it is built again after a choice: gameSettingsAgain)
         if (resumed) onResumeViews();
+    }
+
+    /** The game's settings page again, scrolled where it was, while it still shows titleId: a check read off the main thread came back (GameSettings.shaderUpdateCard) */
+    void gameSettingsAgainFor(String titleId) {
+        if (!isFinishing() && settingsGame != null && settingsGame.titleId.equals(titleId)) gameSettingsAgain();
     }
 
     /** The game's settings page again after a choice changed its rows, scrolled where it was */
@@ -185,6 +197,7 @@ public final class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     @Override public void onBackPressed() {
         if (ReleasePage.back(this)) return;   // the release page over Home
+        if (dev.peanuts.ui.SettingsPage.onBack(this)) return;   // PEANUTS: a tablet's Settings: from a section's page back to the tiles of the sections (dev.peanuts.ui.SettingsPage)
         if (advancedOpen) closeAdvanced();
         else if (settingsPage || settingsGame != null) page(false);
         else super.onBackPressed();
@@ -198,9 +211,10 @@ public final class MainActivity extends Activity {
         LinearLayout content = Ui.page(this, frame, settingsGame != null && !advancedOpen && wide ? 1040 : 900);   // PEANUTS: four covers per row on a handheld (upstream: 640)
         poppedText = null;
         if (settingsGame != null) for (Game x : Game.load(this)) if (x.gameDir.equals(settingsGame.gameDir)) { settingsGame = x; break; }   // its folders as they are now (Folders, Import pack)
-        if (advancedOpen) { accessCard = null; gameBox = null; overlayRow = null; AdvancedPage.build(this, content, advancedTitleId, advancedName, this::closeAdvanced); }
-        else if (settingsGame != null) { accessCard = null; gameBox = null; overlayRow = null; GameSettings.build(this, content, settingsGame, this::gameSettingsAgain, () -> page(false)); }
+        if (advancedOpen) { gameBox = null; overlayRow = null; AdvancedPage.build(this, content, advancedTitleId, advancedName, this::closeAdvanced); }
+        else if (settingsGame != null) { gameBox = null; overlayRow = null; GameSettings.build(this, content, settingsGame, this::gameSettingsAgain, () -> page(false)); }
         else if (settingsPage) buildSettings(content);
+        else if (dev.peanuts.ui.BuildsPage.lay(this, content)) { gameBox = null; overlayRow = null; }   // PEANUTS: the Builds page in Home's place while it is open (dev.peanuts.ui.BuildsPage)
         else buildHome(content);
         bananaTaps(frame);
         if (settingsGame != null || settingsPage || advancedOpen) frame.post(() -> {   // a controller (not touch mode): the focus starts on the page's selected tab, else its first row (Home: refresh puts it on the first tile)
@@ -251,7 +265,8 @@ public final class MainActivity extends Activity {
         return true;
     }
 
-    private String poppedLine(long n) { return "Bananas Popped: " + java.text.NumberFormat.getIntegerInstance().format(n); }
+    /** PEANUTS: the count Peanuts' About shows (dev.peanuts.ui.Cracked, made from these taps), in its words: upstream's line said "Bananas Popped" (n: the taps, now in it) */
+    private String poppedLine(long n) { return "Peanuts cracked: " + java.text.NumberFormat.getIntegerInstance().format(dev.peanuts.ui.Cracked.total(this)); }
 
     /** The player wiki (its pages are written and kept up to date on the project's site, so the app links to it and keeps no copy) */
     static final String WIKI_URL = "https://github.com/igawa6/peanuts-native/blob/main/peanuts/docs/FAQ.md";   // PEANUTS: this fork's questions and answers (upstream: Banana Native's player wiki, which describes that app's screens and games)
@@ -267,25 +282,28 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMarginStart(Ui.dp(this, 10));
         row.addView(settings, lp);
+        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mp.setMarginStart(Ui.dp(this, 10));
+        row.addView(dev.peanuts.users.ProfileButton.make(this, () -> page(true)), mp);   // the user playing now, with two users or more: Profile and switching (dev.peanuts.users)
         return row;
     }
     // PEANUTS end
 
     private void buildHome(LinearLayout content) {
         overlayRow = null;
-        // PEANUTS begin: "Screens off" left of upstream's header buttons (the wiki, Settings), shown only while a build runs (dev.peanuts.ui.Library.screensOffButton)
+        // PEANUTS begin: "Screens off" left of upstream's header buttons (the wiki, Settings), shown only while a build runs (dev.peanuts.ui.Library.screensOffButton);
+        // before them the library's Find, Sort, View and Build all (dev.peanuts.ui.Library.headerTools; on a phone held upright they are the dock's)
         LinearLayout trailing = new LinearLayout(this);
         trailing.setOrientation(LinearLayout.HORIZONTAL);
         trailing.setGravity(android.view.Gravity.TOP);   // as headerButtons' own row: the wiki's label hangs below its button
+        trailing.addView(dev.peanuts.ui.Library.headerTools(this));
         LinearLayout.LayoutParams sop = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         sop.setMarginEnd(Ui.dp(this, 12));
         trailing.addView(dev.peanuts.ui.Library.screensOffButton(this), sop);
         trailing.addView(headerButtons());
         // PEANUTS end
-        content.addView(Ui.header(this, Ui.badge(this, 44), "Peanuts Native", Prefs.buildId(), trailing));   // the build identifier under the title (Prefs.buildId, the part of the overlay's build tag after the app's name), so a screenshot of Home names its build; Settings › About has the full tag   // PEANUTS: rebrand
+        content.addView(dev.peanuts.ui.Library.homeHeader(Ui.header(this, Ui.badge(this, 44), "Peanuts Native", Prefs.buildId(), trailing)));   // the build identifier under the title (Prefs.buildId, the part of the overlay's build tag after the app's name), so a screenshot of Home names its build; Settings › About has the full tag   // PEANUTS: rebrand; homeHeader: the build line is no focus stop
         dev.peanuts.ui.BottomScreen.home(this, () -> page(true));   // PEANUTS: bottom screen (dev.peanuts.ui.BottomScreen)
-        accessCard = accessCard();
-        Ui.add(content, accessCard, 16);
         Ondevice.attach(this, content, content.getChildCount());   // a game being prepared and its progress (hidden when there is none)
         fixGap(content, Ui.GAP);
         gameBox = new LinearLayout(this);
@@ -303,19 +321,9 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private View accessCard() {
-        LinearLayout c = Ui.card(this);
-        c.setBackground(Ui.round(Ui.col(this, R.color.bn_warn_tint), dp(20), Ui.col(this, R.color.bn_banana_deep), dp(1)));
-        c.addView(Ui.heading(this, "Allow file access"));
-        Ui.add(c, Ui.body(this, "Needed to read a dump folder where it is. A .nup file works without it, and a dump folder can be copied into the app instead."), 4);
-        Ui.add(c, Ui.button(this, "Allow", Ui.Kind.PRIMARY, v -> openAccessSettings()), 14, Ui.wrap());
-        return c;
-    }
-
     // ---- Settings page ----
 
     private void buildSettings(LinearLayout content) {
-        accessCard = null;
         gameBox = null;
         content.addView(Ui.header(this, Ui.back(this, v -> page(false)), "Settings", null));
 
@@ -369,12 +377,7 @@ public final class MainActivity extends Activity {
                 .value("On the controller, or the phone without one").view);
         perf.addView(new Ui.Setting(this, "🚀", "Use fast cores", null).toggle(this, Prefs.pinThreads(this), (b, on) -> Prefs.pinThreadsDefault(this, on))
                 .value("Keeps the busiest threads off the small cores").view);
-        Ui.Setting xbox = new Ui.Setting(this, "🅰️", "Xbox button label swap", null).chevron(this);
-        xbox.view.setOnClickListener(v -> new PadFocus.Builder(this).setTitle("Xbox button label swap")
-                .setSingleChoiceItems(Prefs.XBOX_NAMES, Prefs.xboxButtons(this), (d, w) -> { Prefs.xboxButtonsDefault(this, w); xbox.value(Prefs.xboxLabel(w)); d.dismiss(); })
-                .setNegativeButton("Cancel", null).show());
-        xbox.value(Prefs.xboxLabel(Prefs.xboxButtons(this)));
-        ctl.addView(xbox.view);
+        // PEANUTS: the Xbox button label swap row is removed (owner 2026-11-26; Prefs.dropXboxSwap)
         Ui.Setting padMap = new Ui.Setting(this, "🕹️", "Button mapping", null).chevron(this);
         padMap.view.setOnClickListener(v -> PadMapUi.forDefault(this, () -> padMap.value(PadMapUi.label(this, null))));
         padMap.value(PadMapUi.label(this, null));
@@ -384,6 +387,15 @@ public final class MainActivity extends Activity {
         sharpRow = new Ui.Setting(this, "✨", "FSR sharpness", v -> pick("FSR sharpness", GameUpscaler.SHARP_NAMES, GameUpscaler.sharpIndex(GameUpscaler.sharp(this)),
                 w -> GameUpscaler.sharpDefault(this, GameUpscaler.SHARPS[w]))).chevron(this);
         perf.addView(sharpRow.view);
+        Ui.Setting crt = new Ui.Setting(this, "📼", "CRT filter", null).chevron(this);   // PEANUTS: the default for every game (CrtFilter)
+        crt.view.setOnClickListener(v -> new PadFocus.Builder(this).setTitle("CRT filter")
+                .setSingleChoiceItems(CrtFilter.MODES, CrtFilter.mode(this), (d, w) -> { CrtFilter.modeDefault(this, w); crt.value(CrtFilter.label(w)); d.dismiss(); })
+                .setNegativeButton("Cancel", null).show());
+        crt.value(CrtFilter.label(CrtFilter.mode(this)));
+        perf.addView(crt.view);
+        if (dev.peanuts.CompanionCrt.supported())   // PEANUTS: the CRT filter on the companion's page too (dev.peanuts.CompanionCrt; Android 13 and later)
+            perf.addView(new Ui.Setting(this, "🖥️", "CRT filter on the bottom screen", null).toggle(this, CrtFilter.bottom(this), (b, on) -> CrtFilter.bottom(this, on))
+                    .value("The same look on a game's companion screen").view);
         drsRow = new Ui.Setting(this, "📐", "Dynamic resolution", v -> DrsSlider.dialog(this, "", Prefs.drs(this), null, true, w -> Prefs.drsDefault(this, w),
                 this::refreshSettings)).chevron(this);
         perf.addView(drsRow.view);
@@ -451,6 +463,7 @@ public final class MainActivity extends Activity {
         t.setTextIsSelectable(true);
         Ui.add(about, t, 10);
         refreshSettings();
+        dev.peanuts.ui.SettingsPage.lay(this, content);   // PEANUTS: these rows in ten sections, one shown: a sidebar of them on a wide window, a drawer on a phone (dev.peanuts.ui.SettingsPage)
     }
 
     /** A settings group's card of rows, under its section label */
@@ -495,8 +508,9 @@ public final class MainActivity extends Activity {
         i = gated(i);
         if ((settingsPage || settingsGame != null) && (i.hasExtra("game") || i.hasExtra("add_game") || i.hasExtra("ondevice_dump") || i.hasExtra("ondevice_pause"))) page(false);   // these act on Home's cards
         Ondevice.fromIntent(this, i);   // --es ondevice_dump <dump folder> [--ez ondevice_start true] (Ondevice)
+        dev.peanuts.ui.BuildsPage.fromIntent(this, i);   // PEANUTS: a build's notification opens the Builds page (dev.peanuts.ui.BuildsPage)
         GpuDriver.fromIntent(this, i);   // --es gpu_driver_zip <zip> / --es gpu_driver <name | system>
-        if (!BuildConfig.NX_LIVE && i.getBooleanExtra("release_page_sample", false)) Updater.popup(this, ReleasePage.sample(this));   // test builds: --ez release_page_sample true shows the release page with a sample body
+        if (!BuildConfig.NX_LIVE && !BuildConfig.NX_RELEASE /* PEANUTS: nor in its release */ && i.getBooleanExtra("release_page_sample", false)) Updater.popup(this, ReleasePage.sample(this));   // test builds: --ez release_page_sample true shows the release page with a sample body
         PackUi.fromIntent(this, i);   // test app: --es pack_title <id> --es pack_export <folder> | --es pack_import <zip or folder>
         String fg = i.getStringExtra("frontend_game");   // FrontendLaunch: a game it could not start at once
         if (fg != null) { fromFrontend(new File(fg)); return; }
@@ -523,7 +537,7 @@ public final class MainActivity extends Activity {
         List<String> asked = AdbControl.asked(i::hasExtra);
         if (asked.isEmpty()) return i;
         android.util.Log.w("nxnative", "launcher intent from " + getReferrer() + " with " + asked + " ignored: ADB control is off (Settings › Help › ADB control)");
-        Toast.makeText(this, "A command from another app was ignored (Settings › ADB control is off)", Toast.LENGTH_LONG).show();
+        if (!dev.peanuts.smooth.DevView.plain(this)) Toast.makeText(this, "A command from another app was ignored (Settings › ADB control is off)", Toast.LENGTH_LONG).show();   // PEANUTS: Developer view off: the log only (the line above)
         Intent out = new Intent(i);
         for (String k : asked) out.removeExtra(k);
         return out;
@@ -551,7 +565,7 @@ public final class MainActivity extends Activity {
     }
 
     private void onResumeViews() {
-        if (accessCard != null) accessCard.setVisibility(Environment.isExternalStorageManager() || !listNeedsAccess() ? View.GONE : View.VISIBLE);
+        if (gameBox != null) dev.peanuts.ui.Library.accessNeeded(this, !Environment.isExternalStorageManager() && listNeedsAccess());   // Home: "Allow file access" over its tabs (Library.accessRow)
         bananas.setRunning(true);
         refreshSettings();
     }
@@ -732,10 +746,10 @@ public final class MainActivity extends Activity {
             // Why it needs preparing, so the card does not only say "Needs preparing": no pack yet, one that cannot be read, code left unfinished, or a Prepare that
             // stopped part way (its job beside the dump: the button continues it rather than asking to start over)
             Job j = stoppedJob(gd, g.titleId);
-            Problem s = new Problem(j != null ? "Preparing not finished" : dump ? "Needs preparing" : p == null ? "No pack" : "Pack unfinished", dump || j != null);
+            Problem s = new Problem(j != null ? "Build not finished" : dump ? "Not built yet" : p == null ? "No build" : "Build unfinished", dump || j != null);   // PEANUTS: build text in the player's words (0.1.8)
             s.resume = j != null;
             s.reason = dump || j != null ? PrepareText.needsPreparing(pd.isDirectory() && readError != null && new File(pd, "pack.tsv").isFile(), unfinished != null, j != null)
-                    : "This game has no pack that fits, and it is not a dump Prepare can start from. the game page › Folders picks a pack.";
+                    : "This game has no build that fits, and these game files cannot be built from here. Pick a build on the game page under Folders.";
             s.detail = (j != null ? j.statusText(false) + "\n\n" : "") + (readError != null ? readError : unfinished + ".android.key is missing: the rewrite of " + unfinished + " did not finish.")
                     + "\nPack: " + pd + (j != null ? "\n" + j.errorDetail() : "");
             return s;
@@ -796,6 +810,7 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             Game g = Folders.repack(this, card);   // a remembered pack folder that is gone: the usual search instead (app storage first)
             // An APK update whose shaders did not change: the pack's older library becomes this version's by its header (Pack.restamp), before anything else is decided
+            dev.peanuts.build.ShaderUpgrade.cleanStale(new File(g.packDir), BuildConfig.NX_DMSH_VK_CHAIN, System.currentTimeMillis());   // PEANUTS: a killed upgrade's .tmp would keep a restamp out of this version's folder
             String restamped = Pack.restamp(new File(g.packDir), g.titleId);
             if (restamped != null) android.util.Log.i("nxnative", g.titleId + ": shader library v-" + restamped + " taken over as v-" + BuildConfig.NX_DMSH_VK_CHAIN + " (restamp)");
             Problem problem = problem(g);
@@ -868,7 +883,11 @@ public final class MainActivity extends Activity {
     /** The optional shader update from the game's page: Home, then Prepare (Ondevice asks first and says what it will make) */
     // PEANUTS: the card's Update shaders opens this fork's build sheet, as the Build again row does (upstream: Ondevice.prepare(this, new File(g.gameDir), true)): a build
     // from the sheet keeps the pack's note, its companion and its builds with mods in step (dev.peanuts.build.Prepare), which upstream's own Prepare card does not know
-    void updateShaders(Game g) { page(false); dev.peanuts.ui.GameSheet.open(this, g.titleId); }
+    void updateShaders(Game g) {
+        Runnable sheet = () -> { if (isFinishing() || isDestroyed()) return; page(false); dev.peanuts.ui.GameSheet.open(this, g.titleId); };
+        if (dev.peanuts.build.ShaderUpgradeUi.before(this, g.titleId, new File(g.packDir), shaderInputs(g.titleId), false, sheet)) return;   // PEANUTS: an in-place upgrade first (seconds); the sheet then shows what is left
+        sheet.run();
+    }
 
     /** A game's page (a tap or long press on its tile; GameSettings): its settings, saves and storage under tabs, Play in its header */
     private void manage(Game g) { GameSettings.open(this, g); }
@@ -882,13 +901,16 @@ public final class MainActivity extends Activity {
     void gameTab(LinearLayout content, Game g, boolean savesTab) {
         String noProfile = Profile.missing(g.titleId, g.name);
         if (savesTab) {
+            UserSaves.picker(this, content, g);   // PEANUTS: whose save the rows work on, with two or more users (UserSaves, #422)
             LinearLayout saves = Ui.add(content, Ui.listCard(this), 16);
             saves.addView(new Ui.Setting(this, "💾", "Back up saves", v -> SaveUi.backup(this, g)).value(SaveUi.backupLine(this, g)).chevron(this).view);
             saves.addView(new Ui.Setting(this, "♻️", "Restore saves", v -> SaveUi.restoreList(this, g)).value("From a backup; the current save is backed up first").chevron(this).view);
             saves.addView(new Ui.Setting(this, "📥", "Import save", v -> SaveUi.importPick(this, g)).value("A .zip or a save folder").chevron(this).view);
+            UserSaves.copyRow(this, saves, g);   // PEANUTS: Copy to another user
             saves.addView(new Ui.Setting(this, "🗑", "Delete save data", v -> SaveUi.delete(this, g)).value("Backed up first; the game starts from the beginning").chevron(this).view);   // PEANUTS
-            File save = Folders.save(this, g);
+            File save = UserSaves.save(this, g);   // PEANUTS: the picked user's save (upstream: Folders.save)
             TextView where = Ui.add(content, Ui.small(this, "The save: " + (save != null ? save.getPath() : "not set")), 6);
+            UserSaves.where(where, g);   // PEANUTS: kept on the picked user's
             where.setTextSize(12);
             where.setTextIsSelectable(true);
             where.setPadding(dp(4), 0, dp(4), 0);
@@ -920,7 +942,6 @@ public final class MainActivity extends Activity {
         LinearLayout pack = Ui.add(content, Ui.listCard(this), 6);
         if (Ondevice.isDump(new File(g.gameDir)) && noProfile == null)
             pack.addView(new Ui.Setting(this, "🔁", "Prepare again", v -> { page(false); Ondevice.prepare(this, new File(g.gameDir), true); }).value("Remakes what does not fit").chevron(this).view);
-        if (noProfile == null) pack.addView(new Ui.Setting(this, "🔨", "Build again", v -> { page(false); dev.peanuts.ui.GameSheet.open(this, g.titleId); }).value("Remakes what no longer fits · Import again").chevron(this).view);   // PEANUTS: the Build sheet (dev.peanuts.ui.GameSheet); Rebuild keeps the .nup, the sheet's Import again makes it anew
         if (Ondevice.shows(g))   // its card is the progress card: the job's own Manage (Forget, the deletes)
             pack.addView(new Ui.Setting(this, "⏳", "Preparing", v -> { page(false); Ondevice.manageJob(this); }).value("Forget the job or delete its files").chevron(this).view);
         pack.addView(new Ui.Setting(this, "📦", "Export pack…", v -> PackUi.exportPick(this, g)).value("One .zip, into a folder you pick").chevron(this).view);
@@ -929,10 +950,10 @@ public final class MainActivity extends Activity {
         pack.addView(new Ui.Setting(this, "📁", "Folders", v -> Folders.dialog(this, g)).value("Game, pack and save folders").chevron(this).view);
         Ui.add(content, Ui.section(this, "More"), 16);
         LinearLayout more = Ui.add(content, Ui.listCard(this), 6);
+        CharSequence played = dev.peanuts.launch.PlayTime.line(this, g.titleId); if (played != null) more.addView(new Ui.Setting(this, "⏱️", "Played", null).value(played).view);   // PEANUTS: total play time (dev.peanuts.launch.PlayTime)
         if (noProfile == null && Shortcuts.supported(this))
             more.addView(new Ui.Setting(this, "🏠", "Add to home screen", v -> Shortcuts.pin(this, g)).value("A shortcut that starts this game").chevron(this).view);
-        more.addView(new Ui.Setting(this, "📨", "Share log", v -> shareLog(g.titleId)).value("This game's newest log").chevron(this).view);
-        more.addView(new Ui.Setting(this, "🧾", "Share build log", v -> dev.peanuts.ui.BuildLogUi.share(this, g.titleId, g.name)).value("Logs of this game's build, in one .zip").chevron(this).view);   // PEANUTS: Share build log
+        more.addView(new Ui.Setting(this, "📨", "Share log…", v -> dev.peanuts.ui.BuildLogUi.shareLog(this, g.titleId, g.name, null, () -> shareLog(g.titleId))).value("This game's newest run or build").chevron(this).view);   // PEANUTS: one row asks which (dev.peanuts.ui.BuildLogUi.shareLog; upstream: Share log, shareLog(g.titleId))
         String lp = Pack.libraryProblem(new File(g.packDir), g.titleId);
         File save = Folders.save(this, g);
         Ui.Details info = Ui.details(this, "Title ID: " + g.titleId + "\nGame: " + (PickedNup.is(this, g.gameDir) ? new File(g.gameDir).getName() + " (.nup used where it is, picked with the file picker)"
@@ -1097,6 +1118,7 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (dev.peanuts.ui.LibrarySettings.result(this, request, result, data)) return;   // PEANUTS: the library's pickers (keys, folders, the sheet's files)
+        if (request == ProfileShareUi.REQUEST_IMPORT) { ProfileShareUi.importResult(this, settingsGame, request, data); return; }   // PEANUTS (N28): the profile text file picked
         if (Ondevice.activityResult(this, request, result, data)) return;
         if (request == ReadinessActivity.REQUEST) { if (result == ReadinessActivity.FIX_DRIVER) dev.peanuts.ui.DriverActivity.open(this); return; }   // its "Pick a GPU driver"; PEANUTS: the GPU driver page
         if (request == dev.peanuts.ui.DriverActivity.REQUEST_GAME) {   // PEANUTS: refresh the driver label after returning from the game's driver page
@@ -1332,7 +1354,7 @@ public final class MainActivity extends Activity {
         if (packDir.equals(pendingPackPick)) Folders.pickedPack(this, id, packDir.getPath());   // a pack folder the user picked is remembered for this game's next pick and updates
         String note = "";
         String lp = Pack.libraryProblem(packDir, id);
-        if (lp != null) note += " " + lp;
+        if (lp != null) { note += " " + Pack.libraryText(packDir, id); android.util.Log.i("nxnative", id + ": added with " + packDir + ": " + lp); }   // PEANUTS: plain words in the toast; the folders in the log
         String name;
         try { name = Pack.read(packDir).name; } catch (IOException e) { name = id; }
         Toast.makeText(this, "Added " + (name.isEmpty() ? id : name) + "." + note, Toast.LENGTH_LONG).show();
@@ -1349,7 +1371,7 @@ public final class MainActivity extends Activity {
         if (!pack.titleId.equals(id)) return "The pack is for " + pack.titleId + ", the game " + (Nup.isNup(game) ? ".nup" : "folder") + " holds " + id + ".";
         String why = Profile.missing(id, pack.name.isEmpty() ? null : pack.name);
         if (why != null) return why;
-        if (Nup.isNup(game)) {
+        if (Nup.isNup(game) || DumpLayout.Direct.is(game)) {   // PEANUTS: direct NSP/XCI has no romfs/ directory
             String romfs;
             try { romfs = pack.romfsPath(game); } catch (IOException e) { return game.getName() + " cannot be used: " + e.getMessage(); }
             if (romfs == null) return game.getName() + " has no " + pack.romfsSelector() + " with a RomFS (the pack is for version " + pack.version + ").";
@@ -1387,7 +1409,22 @@ public final class MainActivity extends Activity {
                 .setNegativeButton("Cancel", null).show();
     }
 
+    // PEANUTS begin: safe mode (I70/I13, android/README.md): the rung the crash-loop notice's Safe mode button asked for, pending for safeTitle's game
+    // only — a rung never rides another game's start, and startWithDriver spends it on the one safe start (GameActivity.safeRung)
+    private int safeRung;
+    private String safeTitle;
+
+    /** PEANUTS: safe mode's start: run this game once at the ladder's rung (the notice's question was asked already, ExitWatch.askSafe). The last
+     *  rung's pack without mods comes from launch's plain, as Play without mods' does */
+    void launchSafe(String titleId, int rung) {
+        for (Game g : Game.load(this)) {
+            if (g.titleId != null && g.titleId.equalsIgnoreCase(titleId)) { safeTitle = titleId; safeRung = Math.max(1, rung); launch(g); return; }
+        }
+    }
+    // PEANUTS end
+
     void launch(Game card) {
+        final Game asked = card;   // PEANUTS: the card as asked for, before its edition switch: what Play without mods starts again (modsNotReady)
         if (needAccess(new File(card.gameDir))) return;
         if (Edition.on(this, card.titleId) && Edition.offered(card)) {   // the card's edition switch: program 1 of its set, as a game of its own (Edition.forPlay)
             Game e = Edition.forPlay(this, card);
@@ -1400,12 +1437,16 @@ public final class MainActivity extends Activity {
             card = e;
         }
         Game g0 = Folders.repack(this, card);   // a remembered pack folder that is gone: the usual search instead
-        // PEANUTS: code mods that are on play from their own build's pack (dev.peanuts.settings.ModsSection), whatever started the game; off, deleted or not built yet: the normal pack
-        String modPack = dev.peanuts.settings.ModsSection.packToPlay(this, g0.titleId, g0.gameDir, g0.packDir,
-                () -> Toast.makeText(this, "Code mods are on but their build is not ready: the game starts without them (hold the cover › Game › Mods shows the build)", Toast.LENGTH_LONG).show());
-        // PEANUTS begin: ...unless the launcher's own check would refuse that pack (a variant built before the game was updated or rebuilt): then the normal pack
-        // plays and a line says why, in place of the "pack cannot start" dialog, whose Prepare again makes the normal pack and never the variant
+        // PEANUTS begin: code mods that are on play from their own build's pack (dev.peanuts.settings.ModsSection), whatever started the game; off or deleted: the
+        // normal pack. On and their build not ready (not made yet, or made by another version of the app): no start at all (issue #514: the game without its code
+        // mods read the modded game's save and wrote over it at its start, before the first picture), but a question that says when the build is ready and offers
+        // Play without mods after a warning (withoutMods: that one start of the normal pack)
+        boolean plain = safeRung >= SafeMode.RUNGS || withoutMods.remove(g0.gameDir), notBuilt[] = {false};   // PEANUTS: safe mode's last rung (I13) never runs a build with mods
+        String modPack = dev.peanuts.settings.ModsSection.packToPlay(this, g0.titleId, g0.gameDir, g0.packDir, plain ? null : () -> notBuilt[0] = true, plain);
+        // ...and the same when the launcher's own check would refuse that pack (a variant built before the game was updated or rebuilt), in place of the "pack cannot
+        // start" dialog, whose Prepare again makes the normal pack and never the variant
         Game gm = modPack == null || modPack.equals(g0.packDir) ? g0 : new Game(g0.titleId, g0.name, g0.gameDir, modPack, g0.used);
+        boolean stale = false;
         if (gm != g0) {
             boolean refuse;
             boolean toVariant = dev.peanuts.build.ModdedBuild.isVariantPack(new File(gm.packDir));   // (not: the list named a variant and the Mods code gave the game's own pack back)
@@ -1413,9 +1454,10 @@ public final class MainActivity extends Activity {
             if (!refuse && toVariant && Pack.libraryProblem(new File(gm.packDir), gm.titleId) != null) refuse = true;   // no shader update of the game on a variant's folder (Ondevice.autoUpdate below): the Mods section rebuilds it
             if (refuse && toVariant) {
                 gm = g0;
-                Toast.makeText(this, "The build with mods no longer fits this game: it starts without its code mods (hold the cover › Game › Mods › Rebuild with mods)", Toast.LENGTH_LONG).show();
+                stale = !plain;
             }
         }
+        if (notBuilt[0] || stale) { modsNotReady(asked, gm, stale); return; }
         final Game g = gm;
         // PEANUTS end
         File saveGone = Folders.goneSave(this, g);
@@ -1463,6 +1505,26 @@ public final class MainActivity extends Activity {
             }
             android.util.Log.w("nxnative", g.titleId + ": Play anyway: " + b.kind + ": " + b.detail);
         }
+        // PEANUTS begin: an older app version's shaders that this version's tools upgrade in place (seconds, no game files: dev.peanuts.build.ShaderUpgradeUi)
+        // are upgraded first, behind a short wait; then, or when there is nothing to upgrade or the upgrade cannot be made, the launch goes on as before
+        if (dev.peanuts.build.ShaderUpgradeUi.before(this, g.titleId, new File(g.packDir), shaderInputs(g.titleId), true, () -> launchModShaders(g, gd, dump, pickPack))) return;
+        launchModShaders(g, gd, dump, pickPack);
+    }
+
+    /** PEANUTS: the shaders the game's files mods bring, translated first where a mod has none for this app version yet (dev.peanuts.build.ModShadersUi); then launch's end */
+    private void launchModShaders(Game g, File gd, boolean dump, Runnable pickPack) {
+        if (isFinishing() || isDestroyed()) return;
+        if (dev.peanuts.build.ModShadersUi.before(this, g.titleId, new File(g.packDir), dev.peanuts.build.NspDirect.gameHome(gd), true, () -> launchShaders(g, gd, dump, pickPack))) return;   // PEANUTS: the mods' home (beside direct/ for a direct NSP/XCI game)
+        launchShaders(g, gd, dump, pickPack);
+    }
+
+    /** PEANUTS: the profile's shader inputs for the in-place shader upgrade (ShaderUpgradeUi: a library of other shader tables gets none), null without a profile */
+    private static String shaderInputs(String titleId) { Profile p = Profile.of(titleId); return p == null ? null : p.shaderInputs; }
+
+    /** PEANUTS: launch's end, from its shader check on (split off so that it can run after an in-place shader upgrade, ShaderUpgradeUi) */
+    private void launchShaders(Game g, File gd, boolean dump, Runnable pickPack) {
+        if (isFinishing() || isDestroyed()) return;   // PEANUTS: the launcher went while the shaders were upgraded
+        // PEANUTS end
         // The host loads <pack>/shaders/v-<its DMSH_VK_CHAIN>/dmsh_vk.lib: without it the game runs but draws nothing. Say so, and offer to prepare the shaders
         // (a dump) or another pack folder
         String lp = Pack.libraryProblem(new File(g.packDir), g.titleId);
@@ -1493,6 +1555,24 @@ public final class MainActivity extends Activity {
     /** The games Play anyway was chosen for in this process (an untested game version): asked once per launcher start, not at every Play */
     private static final java.util.Set<String> playAnyway = new java.util.HashSet<>();
 
+    // PEANUTS begin: Play while code mods are on and their build with mods is not ready (issue #514). The build is started when it is due (ModsSection.due, as
+    // the game's page does), and the question says how far it is (ModsSection.waitText). Play without mods asks again, with the warning, and then starts the
+    // normal pack once (withoutMods, by game folder: taken by that one start)
+    private static final java.util.Set<String> withoutMods = new java.util.HashSet<>();
+
+    private void modsNotReady(Game card, Game g, boolean stale) {
+        dev.peanuts.settings.ModsSection.due(this, g.titleId, g.name, g.gameDir, g.packDir);
+        Runnable plain = () -> Ui.confirmDanger(this, "Play without mods?", dev.peanuts.build.ModdedBuild.withoutModsWarning(g.name),
+                "Play without mods", () -> { withoutMods.add(g.gameDir); launch(card); withoutMods.remove(g.gameDir); });   // removed again: a launch that stopped earlier (an access question) leaves no plain start for later
+        if (dev.peanuts.settings.ModsSection.convertAsk(this, g.titleId, g.name, g.gameDir, g.packDir, plain)) return;   // a mod made for another version, which its mod kit converts
+        new PadFocus.Builder(this).setTitle("The build with mods is not ready")
+                .setMessage(dev.peanuts.settings.ModsSection.waitText(g.titleId, g.name, stale))
+                .setPositiveButton("OK", null)
+                .setNeutralButton("Play without mods", (d, w) -> plain.run())
+                .show();
+    }
+    // PEANUTS end
+
     /** A pack that cannot run with this game folder: why (its technical part in Details), then Prepare again from the dump (the default), or another pack folder */
     private void packProblem(Game g, String why, String detail, Runnable pickPack) {
         File gd = new File(g.gameDir);
@@ -1505,12 +1585,26 @@ public final class MainActivity extends Activity {
     }
 
     private void start(Game g) {
-        // PEANUTS begin: recommend Turnip before a system-driver launch, with a one-launch bypass.
+        if (g.titleId != null && g.titleId.equalsIgnoreCase(safeTitle)) { startWithDriver(g); return; }   // PEANUTS: safe mode (I13): the rung chose the driver already — no Turnip recommendation, no known-bad question
+        // PEANUTS begin: recommend Turnip before a system-driver launch, or warn before a known bad driver build's, each with a one-launch bypass.
         if (GpuDriver.launchesSystem(this, g.titleId) && Readiness.customDriversFit(Prefs.facts(this, Recommend.SYSTEM))) {   // only where a custom driver can load: a Mali, Xclipse or PowerVR GPU has its system driver alone
             new PadFocus.Builder(this).setTitle("Turnip recommended")
                     .setMessage("You're about to play with the system GPU driver. We recommend Turnip for better game compatibility and stability."
                             + (GpuDriver.selected(this, g.titleId) != null ? "\n\nAn extra driver setting is forcing the system driver. Change that setting to use your selected driver." : ""))
                     .setPositiveButton("Choose driver", (d, w) -> {
+                        gameSettings(g);
+                        dev.peanuts.ui.DriverActivity.openForGame(this, g.titleId, g.name);
+                    })
+                    .setNeutralButton("Play anyway", (d, w) -> startWithDriver(g))
+                    .setNegativeButton("Cancel", null).show();
+            return;
+        }
+        // A known bad build (KnownDrivers) on this GPU: asked at each start, the player decides
+        KnownDrivers.Bad bad = GpuDriver.launchesSystem(this, g.titleId) ? null : GpuDriver.problem(this, GpuDriver.selected(this, g.titleId));
+        if (bad != null) {
+            new PadFocus.Builder(this).setTitle(KnownDrivers.NOTICE_TITLE)
+                    .setMessage(KnownDrivers.notice(bad))
+                    .setPositiveButton("Change driver", (d, w) -> {
                         gameSettings(g);
                         dev.peanuts.ui.DriverActivity.openForGame(this, g.titleId, g.name);
                     })
@@ -1526,6 +1620,11 @@ public final class MainActivity extends Activity {
         Game.touch(this, g);   // the entry played last is the one kept if the list ever holds this game twice
         Intent intent = new Intent(this, GameActivity.class).putExtra("title_id", g.titleId).putExtra("name", g.name).putExtra("game", g.gameDir).putExtra("pack", g.packDir);
         if (getIntent().getBooleanExtra("no_pause", false)) intent.putExtra("no_pause", true);
+        if (getIntent().getBooleanExtra("show_when_locked", false)) intent.putExtra("show_when_locked", true);   // PEANUTS: a test run over the lock screen (GameActivity, issue #198)
+        if (safeRung > 0 && g.titleId != null && g.titleId.equalsIgnoreCase(safeTitle)) {   // PEANUTS: safe mode (I70/I13): this one start rides the ladder's rung; the next Play starts as it usually does
+            intent.putExtra(SafeLaunch.EXTRA, true); intent.putExtra(SafeLaunch.EXTRA_STEP, safeRung);
+            safeRung = 0; safeTitle = null;
+        }
         // PEANUTS begin: the title ID the list holds for this game. A card whose edition switch is on starts program 1 as a game of its own (Edition.forPlay: another
         // title ID, the same game folder), which the list does not hold: a shortcut, the way back to the game and a control command's Play name the list's entry
         String listId = g.titleId;
@@ -1627,7 +1726,7 @@ public final class MainActivity extends Activity {
     void error(String msg) { new PadFocus.Builder(this).setMessage(msg).setPositiveButton("OK", null).show(); }
 
     private static String padPanelLabel(int v) {
-        return PadPanel.OPEN_NAMES[v] + ". By touch: swipe in from the right edge, or Back";
+        return PadPanel.OPEN_NAMES[v] + ". By touch: swipe in from the left edge, or the right edge for the quick menu, or Back";   // PEANUTS: the in-game menus (InGamePanel)
     }
     private static String touchLabel(int m) { return m == TouchControls.MODE_AUTO ? "Auto: hidden while a controller is connected" : TouchControls.MODE_NAMES[m]; }
     private static String rotationLabel(boolean auto) { return auto ? "Automatic: the game follows the phone's rotation, portrait too" : "Landscape: the game window stays horizontal on a phone"; }

@@ -4,6 +4,12 @@
 name: build-apk
 
 on:
+  push:
+    branches:
+      - fix/robust-xci-nsp-import-force-build
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       games:
@@ -12,6 +18,9 @@ on:
       app_id:
         description: App id suffix (lower-case letters and digits), installs beside the official app
         default: "perf"
+      host_opt:
+        description: "Optimization level of the host's C (1 as the Mac host, 2, 3 or fast = -Ofast; PEANUTS: the project builds with fast)"
+        default: "fast"
 
 permissions:
   contents: write
@@ -50,11 +59,32 @@ jobs:
         working-directory: android/app
         run: |
           chmod +x gradlew
+          set -o pipefail
           ./gradlew --no-daemon --stacktrace \
-            -PnxApp=peanuts -PnxAppId="${{ inputs.app_id }}" -PnxGames="${{ inputs.games }}" \
-            -PnxPackStage="$RUNNER_TEMP/stagework/stage" apk
+            -PnxApp=peanuts -PnxAppId="${{ inputs.app_id || 'perf' }}" -PnxGames="${{ inputs.games || '0100000000010000' }}" -PnxHostOpt="${{ inputs.host_opt || 'fast' }}" \
+            -PnxPackStage="$RUNNER_TEMP/stagework/stage" apk 2>&1 | tee "$RUNNER_TEMP/gradle.log"   # PEANUTS: the log is kept for the failure step below
+
+      # PEANUTS: when the build fails, the lines that say why become annotations of the run, which the API shows without downloading the log
+      - name: Why the build failed
+        if: failure()
+        run: |
+          f="$RUNNER_TEMP/gradle.log"; [ -f "$f" ] || exit 0
+          grep -n -E "error:|undefined reference|What went wrong|Execution failed|FAILED|Caused by|cannot find symbol|fatal error|CMake Error" "$f" | head -40 | cut -c1-300 > "$RUNNER_TEMP/why.txt" || true
+          msg=$(sed -e 's/%/%25/g' "$RUNNER_TEMP/why.txt" | awk 'BEGIN{ORS="%0A"}{print}')
+          echo "::error title=Gradle log::${msg}"
+          tail -n 25 "$f" | cut -c1-300 | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}' > "$RUNNER_TEMP/tail.txt"
+          echo "::error title=Gradle log tail::$(cat "$RUNNER_TEMP/tail.txt")"
+
+      - name: Upload pull-request APK
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-native-force-build-apk
+          path: android/app/out/*.apk
+          if-no-files-found: error
 
       - name: Publish the APK as a release asset
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -153,6 +153,52 @@ OpReturn
 OpFunctionEnd
 '''
 
+# PEANUTS(upstream-candidate): a dual-source pixel shader as the translator writes one: two vec4 outputs (locations 0 and 1), each written by four component access chains and stores, one return
+FS_DUAL = '''OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %o0 %o1
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %o0 Location 0
+OpDecorate %o1 Location 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v4 = OpTypeVector %f32 4
+%pv4 = OpTypePointer Output %v4
+%pf = OpTypePointer Output %f32
+%o0 = OpVariable %pv4 Output
+%o1 = OpVariable %pv4 Output
+%int = OpTypeInt 32 1
+%c0 = OpConstant %int 0
+%c1 = OpConstant %int 1
+%c2 = OpConstant %int 2
+%c3 = OpConstant %int 3
+%f0 = OpConstant %f32 0
+%f1 = OpConstant %f32 1
+%f2 = OpConstant %f32 2
+%f3 = OpConstant %f32 3
+%main = OpFunction %void None %fn
+%l = OpLabel
+%a0 = OpAccessChain %pf %o0 %c0
+%a1 = OpAccessChain %pf %o0 %c1
+%a2 = OpAccessChain %pf %o0 %c2
+%a3 = OpAccessChain %pf %o0 %c3
+OpStore %a0 %f0
+OpStore %a1 %f1
+OpStore %a2 %f2
+OpStore %a3 %f3
+%b0 = OpAccessChain %pf %o1 %c0
+%b1 = OpAccessChain %pf %o1 %c1
+%b2 = OpAccessChain %pf %o1 %c2
+%b3 = OpAccessChain %pf %o1 %c3
+OpStore %b0 %f0
+OpStore %b1 %f1
+OpStore %b2 %f2
+OpStore %b3 %f3
+OpReturn
+OpFunctionEnd
+'''
+
 # A pixel shader drawn with a mesh program: flat input 0 (written per primitive), input 1 per vertex, a storage buffer read
 MESH_FS = '''OpCapability Shader
 OpMemoryModel Logical GLSL450
@@ -236,13 +282,53 @@ OpFunctionEnd
 '''
 
 
+# PEANUTS(upstream-candidate): a vertex shader as the translator writes one that indexes its generic attributes at run time: one vec4[16] Input at location 0, read at a
+# computed index (here the vertex index) and at a constant one
+VS_ARRAY = '''OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %in %pos %vid
+OpDecorate %in Location 0
+OpDecorate %pos BuiltIn Position
+OpDecorate %vid BuiltIn VertexIndex
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%i32 = OpTypeInt 32 1
+%u32 = OpTypeInt 32 0
+%v4 = OpTypeVector %f32 4
+%c16 = OpConstant %u32 16
+%c5 = OpConstant %i32 5
+%c15 = OpConstant %i32 15
+%arr = OpTypeArray %v4 %c16
+%pin = OpTypePointer Input %arr
+%pinv = OpTypePointer Input %v4
+%pini = OpTypePointer Input %i32
+%pout = OpTypePointer Output %v4
+%in = OpVariable %pin Input
+%pos = OpVariable %pout Output
+%vid = OpVariable %pini Input
+%main = OpFunction %void None %fn
+%l = OpLabel
+%id = OpLoad %i32 %vid
+%k = OpBitwiseAnd %i32 %id %c15
+%pa = OpAccessChain %pinv %in %k
+%a = OpLoad %v4 %pa
+%pb = OpAccessChain %pinv %in %c5
+%b = OpLoad %v4 %pb
+%s = OpFAdd %v4 %a %b
+OpStore %pos %s
+OpReturn
+OpFunctionEnd
+'''
+
+
 @unittest.skipUnless(shutil.which('spirv-as') and shutil.which('spirv-val'), 'SPIRV-Tools not installed')
 class Rewrites(unittest.TestCase):
-    def module(self, text):
+    def module(self, text, env='spv1.3'):   # PEANUTS(upstream-candidate): env for the SPIR-V 1.4 case
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / 'a.spvasm').write_text(text)
-            subprocess.run(['spirv-as', '--target-env', 'spv1.3', str(Path(d) / 'a.spvasm'), '-o', str(Path(d) / 'a.spv')], check=True)
-            return spv.Module((Path(d) / "a.spv").read_bytes())   # SPIR-V 1.3, as the translator writes
+            subprocess.run(['spirv-as', '--target-env', env, str(Path(d) / 'a.spvasm'), '-o', str(Path(d) / 'a.spv')], check=True)
+            return spv.Module((Path(d) / "a.spv").read_bytes())   # SPIR-V 1.3, as the translator writes; env for the others
 
     def valid(self, m):
         with tempfile.TemporaryDirectory() as d:
@@ -287,6 +373,63 @@ class Rewrites(unittest.TestCase):
         text = self.valid(d)
         if text: self.assertIn('Index 1', text)
         self.assertEqual(spv.const_written_outputs(self.module(FS.replace('OpStore %p %bits', 'OpStore %p %f1').replace('OpStore %p %back', ''))), {0, 1})
+
+    def test_dual_source_whole_store(self):   # PEANUTS(upstream-candidate)
+        # Qualcomm's driver 512.676 refuses a pipeline whose Index 1 output is written per component (measured on FINAL FANTASY XII THE ZODIAC AGE's target-ring
+        # pipelines): the rewrite keeps the per-component stores on a Private copy and writes the output variable whole before every return
+        m = self.module(FS_DUAL)
+        self.assertTrue(spv.dual_source(m))
+        text = self.valid(m)
+        if text:
+            self.assertIn('Private', text)
+            self.assertEqual(text.count('Index 1'), 1)
+            ids = re.findall(r'OpDecorate %(\S+) Index 1', text)
+            self.assertEqual(len(ids), 1)
+            lines = text.splitlines()
+            self.assertEqual(len([l for l in lines if 'OpStore %' + ids[0] + ' ' in l]), 1)   # written whole, once
+            self.assertFalse([l for l in lines if 'OpAccessChain' in l and re.search('%' + ids[0] + r'(?=\s)', l)])   # no per-component access to it
+        m2 = self.module(FS_DUAL.replace('OpDecorate %o1 Location 1', 'OpDecorate %o1 Location 2'))   # not a dual-source pair: untouched
+        before = m2.data()
+        self.assertFalse(spv.dual_source(m2))
+        self.assertEqual(m2.data(), before)
+        m3 = self.module(FS_DUAL, 'spv1.4')   # from SPIR-V 1.4 the interface lists every global: the Private copy stays in it, the new output joins
+        self.assertTrue(spv.dual_source(m3))
+        self.valid(m3)
+
+    def test_split_input_arrays(self):   # PEANUTS(upstream-candidate)
+        # The reflection sees such an array as location 0 alone (m.io); it covers 16 (vk_android_build.py io_locations spreads it with strip_arrays). The split gives one
+        # Input vec4 per location, which the replay's vertex input retype (vka_spvpatch.c) can take one by one, and the computed index reads a Private copy filled first
+        m = self.module(VS_ARRAY)
+        ins = m.io(spv.SC_INPUT)
+        self.assertEqual(sorted(ins), [0])
+        self.assertEqual(m.strip_arrays(ins[0][1]), (m.find_type(spv.OP_TYPE_VECTOR, m.find_type(22, 32), 4), 16))
+        self.assertEqual(spv.split_input_arrays(m), list(range(16)))
+        self.assertEqual(sorted(m.io(spv.SC_INPUT)), list(range(16)))
+        self.assertTrue(all(m.op(t) == spv.OP_TYPE_VECTOR for _, t in m.io(spv.SC_INPUT).values()))
+        text = self.valid(m)
+        if text:
+            self.assertIn('Private', text)
+            self.assertEqual(text.count('OpCompositeConstruct %_arr'), 1)
+        self.assertEqual(spv.split_input_arrays(m), [])   # nothing left to split
+        f = self.module(FS)   # not a vertex shader: untouched
+        before = f.data()
+        self.assertEqual(spv.split_input_arrays(f), [])
+        self.assertEqual(f.data(), before)
+        m4 = self.module(VS_ARRAY, 'spv1.4')   # from SPIR-V 1.4 the Private copy stays in the interface
+        self.assertEqual(len(spv.split_input_arrays(m4)), 16)
+        self.valid(m4)
+
+    def test_split_input_arrays_native(self):   # PEANUTS(upstream-candidate)
+        # the native post-passes (vk_android_spvn.py, spvn.c list_io_locations) reflect the same locations and make the same bytes
+        import vk_android_spvn as spvn
+        if not spvn.available: self.skipTest(f'no libdmsh_spvn: {spvn.WHY}')
+        for src in (VS_ARRAY, FS):
+            data = self.module(src).data()
+            py, nat = spv.Module(data), spvn.Module(data)
+            for sc in (spv.SC_INPUT, spv.SC_OUTPUT):
+                self.assertEqual(list(spvn.io_locations(nat, sc).items()), list(spv.io_locations(py, sc).items()))
+            if py.model == 'vs': self.assertEqual(spvn.split_input_arrays(nat), spv.split_input_arrays(py))
+            self.assertEqual(nat.data(), py.data())
 
     def test_per_primitive_inputs(self):
         # a pixel shader of a mesh program: input 0 per primitive; its storage buffer (Uniform + BufferBlock in SPIR-V 1.3) becomes StorageBuffer + Block in 1.4

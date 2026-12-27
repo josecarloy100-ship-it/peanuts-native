@@ -40,6 +40,7 @@ static APerformanceHintSession *g_s; static int g_state;   // 0 not tried, 1 usa
 enum { MAXT = 16 };
 static int32_t g_tid[MAXT]; static int g_nt, g_dirty;
 static int64_t g_target = 16666667;
+static _Atomic int64_t g_scene_until;   // PEANUTS (N3): CLOCK_MONOTONIC ns until the scene state ends (0: gameplay)
 
 static int avail(void) {
     if (g_state) return g_state > 0;
@@ -75,7 +76,8 @@ static void session_update(void) {   // g_mu held
     if (H.cfg_create && H.cfg_tids && H.cfg_target && H.cfg_pipeline && H.create_cfg && VKA_ENV("DM_VK_ADPF_PIPELINE", 1)) {
         void *c = H.cfg_create();
         if (c) { H.cfg_tids(c, g_tid, (size_t)g_nt); H.cfg_target(c, g_target); H.cfg_pipeline(c, 1);
-                 int r = H.create_cfg(H.get(), c, &g_s); if (r || !g_s) { static int n; if (n++ < 2) VRED("ADPF graphics pipeline session of %d threads not made (%d): a plain one", g_nt, r); g_s = NULL; } else pipe = 1;
+                 // PEANUTS(upstream-candidate): plain ADPF fallback is expected when the platform refuses the graphics-pipeline flag; real session creation failure still logs VRED below
+                 int r = H.create_cfg(H.get(), c, &g_s); if (r || !g_s) { static int n; if (n++ < 2) VLOG("ADPF graphics pipeline session of %d threads not made (%d): a plain one", g_nt, r); g_s = NULL; } else pipe = 1;
                  if (H.cfg_release) H.cfg_release(c); }
     }
     if (!g_s) g_s = H.create(H.get(), g_tid, (size_t)g_nt, g_target);
@@ -110,15 +112,60 @@ void vka_perf_thread(int nice) {
 // sets the CPU clocks and cores of the replay's threads, and the old reports read a frame recorded in 30 ms at 20 fps as on target against the 50 ms period; whether that
 // holds the frame rate low after the phone cools is open (docs/reference/frame-rate.md "A dynamic interval that does not step back up after the phone cools on the Vulkan
 // replay"): DM_VK_ADPF_SPAN=100 is that A/B arm, the default stays until a phone run shows it helps
+int64_t vka_cap_period_clamp(int64_t ns);   // PEANUTS: the active frame cap's period as the shortest (vka_dev.c, the GPU floor's rule too)
 static int span_pct(void) { int vka_floor_adpf(void); int p = VKA_ENV("DM_VK_ADPF_SPAN", -1); if (p < 0) p = vka_floor_adpf() ? 100 : 0; return p <= 0 ? 0 : p > 100 ? 100 : p; }
 static int64_t span_target(double period_s, int pct) { (void)period_s; int64_t vka_floor_period_ns(void); return vka_floor_period_ns() * pct / 100; }
 uint64_t vka_floor_span_of(uint64_t f); uint64_t vka_frame_start_ns(uint64_t f); uint64_t now_ns(void);
+// PEANUTS (I59): the CPU's lowest policy as a percent of its cap (100: every policy at its cap; -1: not readable) —
+// a frame that took long while the CPU sat below its cap was held by the clocks, not the GPU (the pace line's MHz
+// read at a frame, Forgejo #224, #248, #264's marks)
+static int pace_cpu_pct(void) {
+    int low = 100, any = 0;
+    for (int k = 0; k < 16; k++) {
+        char p[96]; unsigned long cur = 0, max = 0; FILE *f;
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_cur_freq", k); if (!(f = fopen(p, "r"))) continue; if (fscanf(f, "%lu", &cur) != 1) cur = 0; fclose(f);
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq", k); if ((f = fopen(p, "r"))) { if (fscanf(f, "%lu", &max) != 1) max = 0; fclose(f); }
+        if (!cur || !max) continue; any = 1;
+        int pct = (int)(cur * 100 / max); if (pct < low) low = pct;
+    }
+    return any ? low : -1;
+}
 static void pace_tick(double period_s);
 void vka_perf_frame(double period_s) {
+    // PEANUTS (N3): the scene state's present-gap detection — a present whose wall gap to the last is far beyond the
+    // game's period (more than 4x it and more than 100 ms: a menu, a load, a scene switch) marks the state 1, and it
+    // stays 1 for a short while after (the load's own slow frames keep the mark fresh), then back to 0
+    {
+        static __thread int64_t gap_last;
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t now = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+        int64_t period_ns = (int64_t)(period_s * 1e9);
+        if (gap_last && period_ns > 0 && now - gap_last > period_ns * 4 && now - gap_last > 100000000ll) {
+            if (!atomic_load_explicit(&g_scene_until, memory_order_relaxed))
+                VLOG("scene switch: the present gap was %.0f ms (the scene state ends 1.5 s after the last one)", (now - gap_last) / 1e6);
+            atomic_store_explicit(&g_scene_until, now + 1500000000ll, memory_order_relaxed);
+        }
+        // PEANUTS (I59): a frame that took long (over twice the period and over 33 ms) with the CPU below its cap
+        // is marked in the log: the frame was held by the clocks, not the GPU (at most one mark a second; a scene
+        // switch above is not a slow frame and takes the mark's place)
+        else if (gap_last && period_ns > 0 && now - gap_last > period_ns * 2 && now - gap_last > 33000000ll) {
+            static int64_t mark_at;
+            if (now - mark_at > 1000000000ll) {
+                int pct = pace_cpu_pct();
+                if (pct >= 0 && pct < 90) { mark_at = now; VLOG("[pace] frame held by the clocks: %.0f ms (%.0f fps); the CPU's lowest policy at %d%% of its cap", (now - gap_last) / 1e6, 1e9 / (double)period_ns, pct); }
+            }
+        }
+        gap_last = now;
+    }
     pace_tick(period_s);
     if (period_s > 0.004 && period_s < 0.2) {   // the shortest period the game asked for (vka_dev.c vka_floor_period_ns)
+        // PEANUTS: a period counts once 60 presents in a row asked for it (within 2 %): a single present at one vsync of a 120 Hz tick (8.3 ms) during a menu or a load
+        // had set the GPU floor's period for the rest of the session, so DM_VK_GPU_FLOOR_AUTO aimed at 8.3 ms in a game presenting every 16.7 ms (Super Mario Bros.
+        // Wonder on the Thor, 2026-11-30); a game that steps between intervals holds each for far longer than 60 presents
+        static int64_t cand; static int run;
         extern _Atomic int64_t vka_period_min_ns; int64_t p = (int64_t)(period_s * 1e9), m = atomic_load_explicit(&vka_period_min_ns, memory_order_relaxed);
-        if (!m || p < m) atomic_store_explicit(&vka_period_min_ns, p, memory_order_relaxed);
+        if (cand && p >= cand - cand / 50 && p <= cand + cand / 50) run++; else { cand = p; run = 1; }
+        if (run >= 60 && (!m || cand < m)) atomic_store_explicit(&vka_period_min_ns, cand, memory_order_relaxed);
     }
     if (!avail()) return;
     vka_perf_thread(0);
@@ -140,7 +187,7 @@ void vka_perf_frame(double period_s) {
             break;
         }
     }
-    int64_t tgt = pct ? span_target(period_s, pct) : period_s > 0.004 && period_s < 0.2 ? (int64_t)(period_s * 1e9) : 16666667;
+    int64_t tgt = pct ? span_target(period_s, pct) : vka_cap_period_clamp(period_s > 0.004 && period_s < 0.2 ? (int64_t)(period_s * 1e9) : 16666667);   // PEANUTS: the frame cap's period for the GPU floor and ADPF (0.1.8)
     pthread_mutex_lock(&g_mu);
     session_update();
     if (g_s && tgt != g_target) { g_target = tgt; H.target(g_s, tgt); VLOG("ADPF target %.2f ms", tgt / 1e6); }
@@ -168,12 +215,31 @@ void vka_perf_frame(double period_s) {
 #include "vka_pace.h"
 void vka_worker_waits(uint64_t *room_ns, uint64_t *sub_ns); uint64_t vka_worker_sub_cpu(void); void mtl_stats(uint64_t *passes, uint64_t *draws);
 const char *vka_floor_state(int *pct, int *res); void vka_present_rates(int *fps, double *hz);
+static void *th_mgr; static int (*th_st)(void *); static float (*th_hr)(void *, int);   // PEANUTS: the thermal manager, looked up once (th_status)
+static void th_look(void) { void *h = dlopen("libandroid.so", RTLD_NOW); void *(*acq)(void) = h ? (void *(*)(void))dlsym(h, "AThermal_acquireManager") : NULL;
+    if (acq) { th_mgr = acq(); th_st = (int (*)(void *))dlsym(h, "AThermal_getCurrentThermalStatus"); th_hr = (float (*)(void *, int))dlsym(h, "AThermal_getThermalHeadroom"); } }
+static int th_status(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, th_look); return th_mgr && th_st ? th_st(th_mgr) : -1; }   // PEANUTS: once, from any thread
 static int pace_thermal(float *headroom) {   // the thermal status (-1: not available) and the headroom (NaN when the platform has none)
-    static int looked; static void *mgr; static int (*st)(void *); static float (*hr)(void *, int);
-    if (!looked) { looked = 1; void *h = dlopen("libandroid.so", RTLD_NOW); void *(*acq)(void) = h ? (void *(*)(void))dlsym(h, "AThermal_acquireManager") : NULL;
-                   if (acq) { mgr = acq(); st = (int (*)(void *))dlsym(h, "AThermal_getCurrentThermalStatus"); hr = (float (*)(void *, int))dlsym(h, "AThermal_getThermalHeadroom"); } }
-    *headroom = mgr && hr ? hr(mgr, 0) : __builtin_nanf("");
-    return mgr && st ? st(mgr) : -1;
+    int s = th_status();
+    *headroom = th_mgr && th_hr ? th_hr(th_mgr, 0) : __builtin_nanf("");
+    return s;
+}
+// PEANUTS: the thermal state on iOS's scale (0 nominal, 1 fair, 2 serious, 3 critical) for hle_nvn.c's thermal cap (frame rates above 30 hold 30 while serious or worse) and
+// its probes' gates. Opt-in on Android: only with DM_THERMAL_CAP set and not 0 (the launcher sets 1 for a profile with thermal_cap 1, Hogwarts Legacy), else -1 (none) as
+// before, so every other game runs as it did. Light and moderate are fair, severe serious, critical and above critical. The status is a binder call: read at most once a
+// second (callers ask once a second, and the probe gates on every frame). A Galaxy S24 Ultra at severe (skin 45 C) had its GPU capped at 231 of 1,000 MHz (kgsl
+// max_gpuclk) while Hogwarts Legacy ran uncapped at 24-37 fps (2026-11-24)
+int dm_thermal_now(void) {
+    static _Atomic int on = -1, cached = -1; static _Atomic uint64_t at;
+    int o = atomic_load_explicit(&on, memory_order_relaxed);
+    if (o < 0) { const char *e = getenv("DM_THERMAL_CAP"); o = e && *e && strcmp(e, "0") != 0; atomic_store_explicit(&on, o, memory_order_relaxed); }
+    if (!o) return -1;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + 1, a = atomic_load_explicit(&at, memory_order_relaxed);
+    if (!a || t - a >= 1000000000ull) {   // two threads may both read it at the turn of a second: harmless
+        int s = th_status();
+        atomic_store_explicit(&cached, s < 0 ? -1 : s >= 4 ? 3 : s == 3 ? 2 : s >= 1 ? 1 : 0, memory_order_relaxed); atomic_store_explicit(&at, t, memory_order_relaxed);
+    }
+    return atomic_load_explicit(&cached, memory_order_relaxed);
 }
 static void pace_cpu(char *b, size_t n) {   // "now/cap" MHz of each cpufreq policy
     size_t o = 0; b[0] = 0;
@@ -270,7 +336,8 @@ void dm_perf_time_constraint(uint64_t period_ns, uint64_t comp_ns) {
     vka_perf_thread(-8);
     if (!avail()) return;
     pthread_mutex_lock(&g_mu);
-    if (!(H.report2 && span_pct()) && period_ns >= 4000000 && period_ns <= 200000000 && (int64_t)period_ns != g_target) { g_target = (int64_t)period_ns; if (g_s) H.target(g_s, g_target); }   // (with DM_VK_ADPF_SPAN vka_perf_frame sets it)
+    int64_t c_ns = vka_cap_period_clamp((int64_t)period_ns);   // PEANUTS: the frame cap's period for the GPU floor and ADPF (0.1.8)
+    if (!(H.report2 && span_pct()) && period_ns >= 4000000 && period_ns <= 200000000 && c_ns != g_target) { g_target = c_ns; if (g_s) H.target(g_s, g_target); }   // (with DM_VK_ADPF_SPAN vka_perf_frame sets it)
     pthread_mutex_unlock(&g_mu);
 }
 // ---------- The [longframe] line's attribution on the Vulkan replay (hle_nvn.c lf_attr's hooks) ----------
@@ -394,5 +461,16 @@ void mtl_gpu_extra(uint64_t f, char *out, size_t n) {
     if (g_tsq[q].f == f && g_tsq[q].state == 2 && g_tsq[q].s[0] && o < n) snprintf(out + o, n - o, "; %s", g_tsq[q].s);
     else if (g_tsq[q].f == f && g_tsq[q].state == 1 && o < n) snprintf(out + o, n - o, "; busiest threads: not read yet");
     pthread_mutex_unlock(&g_tsmu);
+}
+
+// PEANUTS (N3): the scene state (nxhost_scene_state, nxlaunch.c's weak JNI): 0 gameplay, 1 a scene switch or load
+// just landed — the present-gap detection above marked it within the last 1.5 s. The launcher reads it through
+// Native.sceneState (Android 13+: the system's game modes can give a load more performance and interfere less with
+// gameplay); a host without the Vulkan replay never defines it, and the JNI then answers 0
+int nxhost_scene_state(void) {
+    int64_t u = atomic_load_explicit(&g_scene_until, memory_order_relaxed);
+    if (!u) return 0;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec < u ? 1 : 0;
 }
 #endif

@@ -73,6 +73,7 @@ public final class DriverActivity extends Activity {
         ABOUT.put("StevenMXZ/Adreno-Tools-Drivers", "Turnip builds and Qualcomm's own drivers, most of them for Adreno 8xx.");
         ABOUT.put("Balemuni/Balemunis-Aurora", "Turnip builds for Adreno, including an edition tuned for Snapdragon 8 Gen 2.");
         ABOUT.put("JimVulkan/mali-panvk", "Mesa PanVK builds for supported Mali and Immortalis GPUs with Arm's kbase kernel driver.");
+        ABOUT.put("faux123/panvk-faux123-driver-rp4pro", "PanVK builds for Mali-G57, G77, G610 and G710. From v1.1.5 with placed memory maps on G57 and G77.");
     }
 
     static final class Asset {
@@ -197,13 +198,15 @@ public final class DriverActivity extends Activity {
             list.addView(choice(defaultTitle, "Follow the recommendation for this game or the app default.", useDefault, null, true));
         boolean useSystem = !useDefault && pickedDriver(drivers, chosen) == null;
         list.addView(choice("System", gpu != null ? "The phone's own driver for its " + gpu + "." : "The phone's own driver.", useSystem, null, false));
-        for (DriverPort.Driver d : drivers) list.addView(choice(d.name, about(d), d.dir.getName().equals(chosen), d, false));
+        for (DriverPort.Driver d : drivers) list.addView(choice(d.name, withProblem(about(d), problem(d)), d.dir.getName().equals(chosen), d, false));
+        String bestHere = gameTitleId == null ? "" : DriverPort.gameBest(this, gameTitleId);   // PEANUTS: driver matrix (I36): how the drivers ran for this game, a note only — the pick above still decides
+        if (!bestHere.isEmpty()) PUi.add(content, PUi.small(this, bestHere), 8);
 
         PUi.add(content, PUi.section(this, "Add a driver"), PUi.SECTION_GAP);
         String family = DriverMatch.family(gpu);
         if (gpu != null) PUi.add(content, PUi.small(this, "This phone's GPU is " + gpu + ". "
                 + (family == null ? "Check each release's supported GPUs."
-                : family.equals(DriverMatch.MALI) ? "Check PanVK release notes for your GPU model."
+                : family.equals(DriverMatch.MALI) ? MaliDriver.hint()
                 : "Look for drivers made for Adreno " + family + ".")), 8);
         LinearLayout sources = PUi.add(content, PUi.listCard(this), 8);
         String[][] all = new String[0][];
@@ -232,7 +235,7 @@ public final class DriverActivity extends Activity {
         pick.addView(chevron());
         files.addView(pick);
         if (installing) {
-            ProgressBar bar = PUi.progress(this);
+            ProgressBar bar = Strip.card(this);
             bar.setIndeterminate(true);
             PUi.add(content, bar, 12);
         } else if (fileResult != null) {
@@ -251,6 +254,22 @@ public final class DriverActivity extends Activity {
         return d == null ? "System" : d.name;
     }
 
+    /** A known bad build's line for this phone (KnownDrivers through DriverPort.problem), null for none */
+    private String problem(DriverPort.Driver d) {
+        try { return DriverPort.problem(this, d); } catch (ReflectiveOperationException | RuntimeException e) { Log.w(TAG, "driver problem: " + e); return null; }
+    }
+
+    /** The line under a driver's name with a known problem after it, in the danger colour */
+    private CharSequence withProblem(String about, String problem) {
+        if (problem == null) return about;
+        android.text.SpannableStringBuilder s = new android.text.SpannableStringBuilder(about);
+        if (s.length() > 0) s.append('\n');
+        int from = s.length();
+        s.append(problem);
+        s.setSpan(new android.text.style.ForegroundColorSpan(getColor(R.color.bn_danger)), from, s.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return s;
+    }
+
     /** A driver's line under its name: version and author, and the app's recommendation */
     private static String about(DriverPort.Driver d) {
         StringBuilder s = new StringBuilder();
@@ -262,7 +281,7 @@ public final class DriverActivity extends Activity {
     }
 
     /** A driver to pick: a radio, its name over its line, Remove beside a custom one */
-    private LinearLayout choice(String title, String line, boolean on, DriverPort.Driver d, boolean useDefault) {
+    private LinearLayout choice(String title, CharSequence line, boolean on, DriverPort.Driver d, boolean useDefault) {
         LinearLayout r = row(title, line, v -> pick(d, useDefault));
         RadioButton radio = new RadioButton(this);
         radio.setChecked(on);
@@ -346,7 +365,7 @@ public final class DriverActivity extends Activity {
         Read r = READ.get(repo);
         if (r == null || System.currentTimeMillis() - r.at > CACHE_MS) { load(repo); r = null; }
         if (r == null) {
-            ProgressBar bar = PUi.progress(this);
+            ProgressBar bar = Strip.card(this);
             bar.setIndeterminate(true);
             PUi.add(content, bar, 20);
             return;
@@ -435,7 +454,7 @@ public final class DriverActivity extends Activity {
         box.addView(top);
         if (mine) {
             if (!job.finished) {
-                jobBar = PUi.progress(this);
+                jobBar = Strip.card(this);
                 jobText = PUi.small(this, "");
                 PUi.add(box, jobBar, 8);
                 PUi.add(box, jobText, 4);
@@ -515,7 +534,7 @@ public final class DriverActivity extends Activity {
     static List<Release> releases(String repo) throws Exception {
         HttpsURLConnection c = open("https://api.github.com/repos/" + repo + "/releases?per_page=30", "application/vnd.github+json");
         String body;
-        try (InputStream in = c.getInputStream()) { body = new String(in.readAllBytes(), StandardCharsets.UTF_8); }
+        try (InputStream in = c.getInputStream()) { body = new String(dev.nxnative.android.Streams.readAll(in), StandardCharsets.UTF_8); }
         finally { c.disconnect(); }
         List<Release> out = new ArrayList<>();
         JSONArray rel = new JSONArray(body);

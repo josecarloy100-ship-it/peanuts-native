@@ -60,6 +60,7 @@ Used at `DM_FPS_TARGET=0` and for the interval the framework keeps while the VFR
 
 ### CPU
 
+- **Vulkan replay attachment checks (Android).** On an AYN Thor with Turnip 27.0.0-R2, update 1.9.0 and a 60 fps cap, a profile of an outdoor scene showed repeated comparisons of the same render targets and repeated depth texture checks. Two runs each from the same save and warm pipeline cache averaged 12.01 → 11.77 ms of replay CPU per frame and 56.9 → 57.4 fps over the six gameplay windows per run. Both averaged about 3,850 draws per frame and 14.2 ms median GPU busy time. [Vulkan draw attachment checks](../../../docs/reference/rendering.md#repeated-attachment-checks-on-vulkan-draws-android). <!-- PEANUTS(upstream-candidate) -->
 - **Resolved: CPU hitches (Mac).** In steady play, frames with 30–210 ms of CPU work came every 1–10 s (Zora's Domain, M2 Max): the main thread and the two workers spinning in one job queue poll (`main+0xef62dc`). The first item of some of its jobs is for the thread of core 0; the threads of cores 1 and 2 wait until it is taken (the queue's flag at +0x98, its cursor at +0x94), taking and releasing the queue's lock (+0x1c) on every pass. Polled at full speed by the two workers, the lock went back and forth between their cores, and the main thread lost nearly every exclusive store: in 40 s of a Time Profiler trace it never held the lock while each worker held it about 750 times, and the three spun for 30–210 ms at a time. The spin-wait rule's lock case takes that loop: the workers leave the lock a moment between passes. Zora's Domain on an M2 Max at 120 Hz (42 s of steady play, three runs each, before → after): standing still, frames over 30 ms of CPU work 2.8 / 6.3 / 3.5 → 0 per 30 s, the frame's work p99 20–21 → 8.3–8.4 ms, late frames 2.8 / 5.6 / 2.8 → 2.1 / 0.7 / 2.1 per 30 s; turning the camera, CPU hitches 11.9 / 13.3 / 6.3 → 0, p99 21–25 → 9–15 ms, late frames 12.6 / 13.3 / 7.7 → 1.4 each. Found with `DM_HITCH_DUMP` (the main thread and two workers in one guest loop with no SVC; x0 held the item index) and an `xctrace` Time Profiler trace.
 - The spin-wait search takes 310 loops in `main` (308 before the lock and store rules; the new two are the job queue and a state setter at `main+0xf82230` that stores its state and returns on the second pass unless another thread changed it) and widens one in `subsdk0` (`0x27804`, the movie library's thread loop, 6 → 23 instructions). Rewriting `main` takes 26 s of CPU instead of 19.
 - `PlacementMgr` and `RadarMgr` yield once per item of their batches (the back-off stretched a 94,263-item radar batch to about 30 s). A yield whose caller's x19–x28 moved now returns at once: outdoors on the Mac, CPU energy went from 0.35–0.74 to 0.21–0.34 W at 60 fps, CPU from 76–83% to 96–106% of a core, and the frame interval's p99 from 19 to 20–21 ms. A `sched_yield` on each of their 200,000 yields a second cost a third of a core more than the back-off had.
@@ -161,6 +162,15 @@ Every kind of cold start also shows the game's own 130–220 ms frames every 9�
 
 On this Mac the background prewarm also ends before the save loads, so the step changes the first minute only where the prewarm is slower than the way into play: a slower device, fewer cores, a longer list, a player who skips through the title. Frames over 25 ms without pipeline work (20–71 per run) are the game's own and vary with the machine's other load.
 
+<!-- PEANUTS begin: picture shapes -->
+## Picture shapes (Android)
+
+Game settings › Display offers **Fill the screen** on 1.6.0 (not 1.9.0) through three `aspect_plan` rows of kind `ratio_fmov`, at the sites of the community's any-aspect patch for 1.6.0 (BOTW-AAR by Fayaz), read on the 1.6.0 pack's main: two `fdiv s0,s0,s1` that make the ratio from the width and the height (`main+0xe0ad68`, `main+0x15c2148`) and the getter's `ldr s0,[x0,#0xb0]` (`main+0x1271870`) become `fmov s0,#imm8`. That instruction holds only some values, so the view's ratio is the nearest one (1.125 for a 1.148 screen, 2.375 for 21:9: within 3.2 %) while the picture is shown at the screen's exact shape. The rows change the 3D view only: the HUD and the menus are still drawn for 16:9 and take the picture's shape with it (the community tool edits the layout files for that, which these rows do not).
+
+**On an AYN Thor (2026-11-21, Turnip 27.0.0-R2, main `8e9978d5…`, the second screen, window 1240x1080 → 31:27):** the log has `aspect plan: 3 words for the 1.1481 picture`, and two runs of 82 s and about 130 s have no `CRASH` line. **No picture was taken** (the Thor's screens were off by then), so the view, the HUD and the menus are all still to be looked at.
+
+<!-- PEANUTS end -->
+
 ## Mac routes
 
 ### The regression route (2026-10-29, current)
@@ -204,6 +214,12 @@ Before publishing, the fixes were integrated with main's pipeline archive and GP
 - The frame step under load: `DM_TEST_PRESENT_LAG=1,12` (12 ms added to every frame: 30 fps at 1.000 of real time).
 
 ## Found on this game
+
+- [Releasing one texture invalidated unrelated Vulkan descriptors](../../../docs/reference/rendering.md#releasing-one-texture-invalidated-unrelated-vulkan-descriptors). On an AYN Thor with Turnip 27.0.0-R2 at a 60 fps cap, alternating modes in the same outdoor scene (1.9.0) reduced replay CPU time from 11.83 to 11.33 ms per frame. Generation-related misses went from about 710 to 39 per frame. <!-- PEANUTS(upstream-candidate) -->
+
+- PEANUTS, Android: [A pass sampling its own attachment in tile memory (Android, Turnip)](../../../docs/reference/rendering.md#a-pass-sampling-its-own-attachment-in-tile-memory-android-turnip): shrine pictures players fixed with `TU_DEBUG=sysmem`; the passes that sample their own target are now announced as feedback loops, so Turnip renders only those in system memory (no GPU time measured against it in the Shrine of Resurrection).
+
+- PEANUTS(upstream-candidate), Android: [Upsample pass reading the level above the one it renders (Android)](../../../docs/reference/rendering.md#upsample-pass-reading-the-level-above-the-one-it-renders-android): the Sheikah glow (the pedestal in the Shrine of Resurrection) low-resolution and blocky on 1.6.0, Peanuts Native GitHub issue #170.
 
 - PEANUTS, Android: [Desired present times chosen before GPU and queue waits](../../../docs/reference/frame-rate.md#desired-present-times-chosen-before-gpu-and-queue-waits-android): stale deadlines and misleading on-time counts are corrected at submission; subsequent outdoor tests still show short/long presentation pairs.
 

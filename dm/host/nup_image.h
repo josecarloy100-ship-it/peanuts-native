@@ -196,7 +196,10 @@ static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
               else {
                   uint64_t size = nup_u64(r + 8), xo = nup_u64(r + 0x10), xs = nup_u64(r + 0x18); uint8_t codec = r[0x40];
                   if (codec > 1) NUP_BAD("unknown codec %u", codec);
-                  if (size && (xo < blob || (xo % 16 && !nsp) || xs > fsize - xo || xo > fsize)) NUP_BAD("a file's extent is out of bounds");
+                  // Check the start before subtracting it from fsize: unsigned subtraction would wrap when xo > fsize,
+                  // allowing a corrupt extent near the end of the TOC to pass validation and fail only at runtime.
+                  if (size && (xo > fsize || xs > fsize - xo || xo < blob || (xo % 16 && !nsp)))
+                      NUP_BAD("a file's extent is out of bounds");
                   if (!codec && xs != size) NUP_BAD("a raw file's extent is not its size");
                   if (codec == 1) { if (!xs) NUP_BAD("an empty zstd extent"); nz++; }
               }

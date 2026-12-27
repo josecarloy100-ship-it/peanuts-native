@@ -44,7 +44,9 @@ class NeedleTests(unittest.TestCase):
         keys = split.uniq_keys(found)
         # These stages are independent programs; the main/GSC wrapper is not a pair.
         self.assertEqual(split.var_pairs(found), set())
-        self.assertEqual(len(split.separable_pairs(keys)[0]), 1)
+        _read = lambda k: keys[k]
+        _read.index = keys   # separable_pairs iterates the keys through read.index
+        self.assertEqual(len(split.separable_pairs(_read)[0]), 1)
         self.assertTrue(all('#NEEDLE@' in label for label, *_ in found))
 
     def test_container_bounds_reject_truncated_or_string_magic(self):

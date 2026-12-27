@@ -35,6 +35,13 @@ Update 1.1.0 (v65536) over the base game, SDK 19.3.16. Unity 2022.3.62f2 IL2CPP 
 - The prebuild makes 9,507 pipeline bases from 9,522 shader pairs on the Mac: none fail, 15 are left to the draws. A run on them compiled no base during play (`0 compiled, 165 from the archive`).
 - `pso_manifest.tsv` has 524 lines, recorded along the route below and through a save load.
 
+<!-- PEANUTS begin: picture shapes -->
+## Picture shapes (Android)
+
+**Untested.** Game settings › Display offers **Fill the screen** on 1.1.0 through 2 `aspect_plan` rows that nobody has seen on a device (`aspect_plan_untested 1`, and the Fill choice says so). They are every place this build's main has the packed 1920x1080 sizes in code and the 16/9 float words, from a scan of the code on 2026-11-21 with each expected word read on the pack; no community patch stands behind them. With Fill the 3D view may follow the screen, the HUD and menus may not, or the game may draw wrongly or not start. Fit and Stretch are unchanged. Open: every screen, at any shape.
+
+<!-- PEANUTS end -->
+
 ## Mac routes
 
 - Build with `scripts/build_ipa_from_nsp.py <dump folder> --platform mac` and use its printed command.
@@ -54,3 +61,5 @@ Update 1.1.0 (v65536) over the base game, SDK 19.3.16. Unity 2022.3.62f2 IL2CPP 
 - Sound is checked only in the log (one AudioOut, no underruns): nobody has listened to it. Input has gone only through `DM_CTL`, not a controller or the keyboard.
 - Everything past the sewer's first room, including bosses and the area changes after it, and memory there.
 - The base game alone was not played or registered; packing it takes a derived profile.
+
+- <!-- PEANUTS --> The [targeted shader split](../../../android/SHADERS.md#targeted-split) uses [226 observed RomFS files](shader_files.tsv) out of 3,101 on 1.1.0. A full split took 9.0 s and the targeted one 2.5 s on a PC; the targeted tables match the full scan's and the profile's byte for byte.

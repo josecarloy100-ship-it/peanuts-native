@@ -92,7 +92,7 @@ adb pull /sdcard/Android/data/dev.nxnative.android/files/logs/
 
 If the game crashed, also send `nxnative-logcat.txt` (it has the phone's own crash report, a `DEBUG` backtrace) or `adb logcat -d -b crash`.
 
-To see what went wrong without reading the whole log, run `python3 scripts/log_digest.py <log, folder of logs or zip>` (add `--logcat <file>` and `--exit <last-exit.txt>` when you have them): about 50-80 lines with the device and driver, the stage the run reached, one verdict in the words of the app's "The game stopped unexpectedly" notice, the crash, the `[RED]` lines grouped, the symptom entries they match and the frame rate. `--filter` prints the log itself without its routine lines (`dm/tools/log_noise.tsv`), each line with its number. Both shorten app folders and leave out key-like lines; the rules are in `dm/tools/log_rules.tsv`.
+To see what went wrong without reading the whole log, run `python3 scripts/log_digest.py <log, folder of logs or zip>` (add `--logcat <file>` and `--exit <last-exit.txt>` when you have them): about 50-80 lines, first the error with its id from `dm/tools/errors.tsv` and one technical line (`crash-host-guest: SIGSEGV, read of 0x40f5710000 (accerr), pc libnxhost.so+0x394f7c, …`), then the device and driver, the stage the run reached, one verdict in the words of the app's "The game stopped unexpectedly" notice, the crash, the `[RED]` lines grouped, the symptom entries they match and the frame rate. `--filter` prints the log itself without its routine lines (`dm/tools/log_noise.tsv`), each line with its number. Both shorten app folders and leave out key-like lines; the rules are in `dm/tools/log_rules.tsv`.
 
 ## What the log says at each stage
 
@@ -100,7 +100,7 @@ Each line below starts with `[nxlaunch]` (the launcher) or `[dm]` (the host). Th
 
 | Stage | Line | It means |
 |---|---|---|
-| 1 Launcher | `[nxlaunch] env DM_ROMFS=/storage/emulated/0/SW2/DonkeyKongBananza/updates/458752/romfs` and the other `env` / `arg` lines; `hooks: window yes, input yes, lifecycle yes` | the game process started and passed the folders |
+| 1 Launcher | `[nxlaunch] env DM_ROMFS=/storage/emulated/0/SW2/DonkeyKongBananza/updates/458752/romfs` and the other `env` / `arg` lines; `hooks: window yes, input yes, lifecycle yes`; `[nxlaunch] shell: SM-S921B, Android 14 (SDK 34), One UI 6.1, quirks: battery-restriction,gpu-driver` | the game process started and passed the folders; the shell line names the phone's vendor layer (the [compatibility matrix](#compatibility-matrix)) |
 | 2 Host started | `[nxlaunch] nxhost_main starts on its own thread (8 MiB stack)`, then `[dm] build: commit …, shader chain …, profile 040074A01BF12000` | `libnxhost_<title ID>.so` loaded and its crash handlers are in place behind ART's |
 | 3 Thread slots | `[dm] thread slots: tpidr_el0 + 0x10 → K18 +0 KTLS +8 KTLR +0x10 KGATE +0x18` | the host's slot block sits in Bionic's `TLS_SLOT_APP`; `FATAL … TLS_SLOT_APP … another library uses the slot` or `thread slot layout mismatch` stops here |
 | 4 Loader done | `[dm] main: gates … keys 0/1/2/3`, `[dm] sdk: gates …`, `[dm] main: base 0x… size …`, `reloc …`, `force: … entries hit`, `[dm] sdk: NintendoSDK nnSdk-…`, `[dm] stubs=…` | both modules mapped, relocated and their code made executable; `FATAL open …` names a file missing from the pack |
@@ -152,6 +152,19 @@ A game's page (tap its tile) has **Back up saves**, **Restore saves** and **Impo
 - Tests: `python3 dm/tools/tests/test_android_saves.py` runs `SaveStore`, `SaveMigrate` and `Profile` on the Mac's JVM (`android/app/src/jvmtest`): the one-time copy (copied and checked, never over an app save, the old folder unchanged, a failed copy leaving no save to play from and copied whole at the next start, an old save with a journal or in use left alone), backups (main and device), restores with their automatic backup, a damaged backup refused, swaps stopped after the set file, after `.pend1` and inside stage 2, each journal rule, the lock held by another process, refused sources, stale leftovers, canonical paths and the case-insensitive check; and it compiles the host's journal code from `plat_android.c` for the Mac and recovers the same stopped states with both, which must leave the same files.
 - On the phone: back up, play a little and save, restore the backup and check the game loads the older save; `ls /sdcard/Switch2/save-backups/<title ID>/` shows both backups.
 
+## Compatibility matrix
+
+Which phones the launcher and the games were run on, and what each one does that others do not: [`docs/compatibility.tsv`](../docs/compatibility.tsv), one row per (API level, vendor, shell, GPU), with the date it was last run and what is known of it. The launcher runs on Android 12 (SDK 31, `-PnxMinSdk=31`); the games need Android 13 (SDK 33) and a Vulkan 1.3 driver — on 31/32 the launcher runs and the game's start shows the notice (`GameActivity`'s `android.sdk` row, [test_android_api31.py](../dm/tools/tests/test_android_api31.py)). Vendor shells matter because they are not stock Android: Samsung's One UI restricts the battery and ships an older GPU driver, Xiaomi's MIUI/HyperOS caps the thermals, OPPO's ColorOS restricts the battery too. Every game log names the shell (`[nxlaunch] shell: …`, `DeviceShell.shellLine`), so a report from Settings › Readiness › **Share report** or a build log says which row it belongs to.
+
+To run the matrix on a phone (each row: install, add the game, run the scripted scenario of [Fast test runs](#fast-test-runs), send the log back):
+
+1. Install the APK of the branch (`cd android/app && ./gradlew -PnxApp=peanuts -PnxAppId=matrix -PnxPackStage=$W/packer/stage apk`; the `matrix` id keeps it beside other builds).
+2. Run the game with the same scenario on the phone (`peanuts/scripts/ab_compare.py` with one side, or the `DM_KEYS` steps of step 5), for at least the length of the scenario plus two minutes (the thermal rows need the long run).
+3. Send the log back (step 7) and add or update the row of `docs/compatibility.tsv`: the `tested` date, and in `known` what the run showed (a driver that draws better, a restriction to turn off, a frame rate that drops after N minutes). The `quirks` of the shell line go with it.
+4. A phone nobody here has: run it once, write the row, and say in `known` "not run here before" — the point of the matrix is the rows that are not there yet.
+
+The known quirks per vendor are in `DeviceShell.quirksOf` (battery-restriction, gpu-driver, thermal-limits) and are checked by [test_android_apilayer.py](../dm/tools/tests/test_android_apilayer.py) against the JVM test `ShellLayerJvmTest`.
+
 ## Pause and background power
 
 Press Home with the game running, wait, open it again: the log has `[lifecycle] background: … since the last pause or resume …` and, coming back, `[lifecycle] foreground: … in <s>` with the threads' CPU over the whole background stay (it should be a few tens of milliseconds a minute; any thread named there with real time is a busy loop to look at), then `[lifecycle] foreground, paused: the game waits for a tap`. The screen shows "Paused"; a tap logs `[lifecycle] continued: …`. The in-game panel's **Pause the game** does the same without leaving. With `DM_WATCH_STALL` set, a long pause must not end in `[RED] watchdog`.
@@ -170,6 +183,8 @@ adb shell rm /sdcard/Android/data/dev.nxnative.android/files/env.txt     # back 
 The `chmod` is needed: a file `adb shell` writes there belongs to the shell user, readable only by its group, which the app is not in; without it the run goes on with no switches and the log says `[nxlaunch] [RED] env.txt: … exists but cannot be read`. The log lists each switch the host got as `[nxlaunch] env KEY=VALUE`.
 
 `DM_SVC=1` logs the memory SVCs, `DM_THR=1` the thread SVCs, `DM_FS=1` file opens, `DM_NVN_LOG=1` NVN objects, `DM_WATCH_STALL=<s>` dumps every thread when the game stops making progress for that long ([03-bringup.md](../docs/agents/03-bringup.md)).
+
+<!-- PEANUTS --> **ArbitrateLock spin:** `PN_LOCK_SPIN=<µs>` (off by default, at most 200) lets a game thread that would sleep in ArbitrateLock watch the lock word that long while the owner runs; the log says `ArbitrateLock spin: up to N µs while the owner runs`, and every 10 s a `[lockspin]` line counts ArbitrateLock calls, sleeps and spins; `PN_LOCK_SPIN=0` gives those lines without the spin, for an A/B. For games whose worker threads stall each other on one lock ([Lock handoffs to a sleeping waiter queue up threads that share a lock](../docs/reference/threads.md#lock-handoffs-to-a-sleeping-waiter-queue-up-threads-that-share-a-lock-android)).
 
 **A test crash** (test app only): `DM_TEST_CRASH=java` throws an exception on the game's main thread 10 s after the start, `DM_TEST_CRASH=native` faults on a thread of its own; the game's screen goes and the launcher shows "The game stopped unexpectedly" with the cause and Share log ([README, When the game stops unexpectedly](README.md#the-launcher)). The log has `[RED] crash:` lines (java) or `CRASH sig=11` (native); `adb shell run-as dev.nxnative.android cat files/last-exit.txt` shows the record. Remove the line afterwards.
 
@@ -264,6 +279,19 @@ adb shell 'f=/sdcard/Android/data/dev.nxnative.android/files/env.txt; printf "DM
 - `DM_MARK_KEYS_STOP=1`: no presses after the mark, so the level is not played by the script.
 
 Start from a fresh copy of the seed save ([Saves](#saves)). Measured on the PNM-N49 (2026-11-02, `am start` to the mark): 49.2 s with `DM_KEYS=15:A*38/2`, 44.7, 49.3 and 50.4 s with `DM_FASTBOOT=1`. The presses take about 3 s off the time from the first present to the level load (23.2 s → 20.2-20.5 s); the run-to-run spread of the rest is as large. What is left is the game's ([the game's note](../dm/games/040074A01BF12000/README.md#boot-android)): the first present 6-9 s after start, the autosave notice before the title (about 15 s, takes no input), the title and the save's menus (about 4 s) and the level load (18-21 s, 0 new pipelines; `DM_FS=1`'s `[fs]` lines put the host's open and read time at about 3 s of it)
+
+## Which commit made it worse (bisect)
+
+`peanuts/scripts/bisect_commits.py` (I75) runs the scenario of [Fast test runs](#fast-test-runs) half-way through a range of commits: each commit gets its own APK (`-PnxAppId=bs-<commit>`, its own data folder on the phone), is installed, run for `--seconds` with the same `--keys`, and its master log compared with the reference (the oldest commit of the range) by the metric of `--metric` (the N26's: `present_fps_mean`, `p95_ms_worst`, `pss_mean`, …). The commit that worsens it more than `--worse` % is the first suspect; the report names it and the last good commit before it:
+
+```sh
+python3 peanuts/scripts/bisect_commits.py --title 040074A01BF12000 \
+    --game /storage/emulated/0/Switch2/DonkeyKongBananza \
+    --from v0.1.7 --to HEAD --metric present_fps_mean --worse 10 \
+    --keys '15:A*38/2' --seconds 120 --reps 1 --cooldown 90
+```
+
+It needs the adb on the PC and the game's dump on the phone (the same `--game` path for every APK: each `bs-<commit>` app gets the game added once before its runs). The walk: the reference runs first (a build that fails there stops the bisect, exit 2), the newest commit runs second (if it did not worsen, the range is clean, exit 0), then the classic bisect between the two — a commit that does not build or does not run counts as bad. Exit 3 means it found the first suspect; `--resume <report.json>` keeps the steps already run and only runs the missing ones. Each APK is uninstalled after its runs (`--keep-installed` keeps them; `--keep-apks` keeps the APKs in `<out>/apk/`). The worktrees it creates live in `<out>/work` (remove them with `git worktree remove` when done).
 
 ## Live control
 

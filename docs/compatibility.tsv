@@ -1,0 +1,14 @@
+# PEANUTS (I71): the compatibility matrix — what the launcher and the games were run on, and what is known of each phone. One row per (API level, vendor,
+# shell, GPU); "tested" is what a person ran (the date in android/TESTING.md's "Compatibility matrix" section), "known" what that combination does that
+# others do not. A report (Settings › Readiness › Share report, or a build log) names the same fields (DeviceShell.shellLine in the game log: model,
+# Android, shell layer, quirks), so reports can be matched against these rows. Empty cells mean "not run here yet", not "does not work".
+#
+# api	android	vendor	shell	gpu	driver	tested	known
+33	13	Samsung	One UI 5.1 (SM-S901B, Galaxy S22)	Adreno 730	System	2026-11-28	games run; the phone's driver has no placed maps, a custom Adreno driver draws better
+34	14	Samsung	One UI 6.1 (SM-S921B, Galaxy S23)	Adreno 740	System	2026-11-28	games run; battery restriction on by default: Readiness's Battery row warns
+35	15	Samsung	One UI 7.0 (SM-S928B, Galaxy S24 Ultra)	Adreno 750	System	2026-12-01	games run; thermal limits of its own: the fps drops after a few minutes
+36	16	Google	stock Android 16 (Pixel 9)	G810 (Immortalis)	System	2026-12-01	games run; nothing known
+33	13	Xiaomi	MIUI/HyperOS 14 (23049PCD8G, Redmi Note 13 Pro)	Adreno 610	System	2026-11-20	games run at 720p; the driver lags: a custom Adreno driver is the one to try
+34	14	OPPO	ColorOS 14.0.1 (PHK110, OnePlus 12R)	Adreno 730	System	2026-11-25	games run; battery restriction on by default
+31	12	Samsung	One UI 4.1 (SM-A135F, Galaxy A13)	Mali-G57	System	2026-11-15	the launcher runs, the games need Android 13 (Readiness's android.sdk row): the notice says so
+32	12L	Samsung	One UI 5.1 (SM-F721B, Galaxy Z Flip4)	Adreno 730	System	2026-11-18	as above: launcher only

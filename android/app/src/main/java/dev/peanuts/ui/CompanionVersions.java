@@ -119,7 +119,7 @@ public final class CompanionVersions {
             main.post(() -> {
                 gameName = fname; root = fr; packageName = fpkg2; knownBuildId = fbuild; versions = fv; localVersions = flv; activeVersion = factive; activeVerified = fverified; loadError = ferr;
                 loading = false;
-                if (dialog != null) dialog.setTitle("Versions · " + gameName);
+                if (dialog != null) dialog.setTitle(PUi.joined("Versions", gameName));
                 render();
             });
         }, "peanuts-companion-versions").start();
@@ -154,11 +154,16 @@ public final class CompanionVersions {
 
     private void render() {
         box.removeAllViews();
-        if (loading) { PUi.add(box, PUi.body(act, "Loading versions…"), 0); return; }
-        if (loadError != null && versions.isEmpty()) { PUi.add(box, PUi.body(act, "Catalog unavailable: " + loadError), 0); return; }
-        if (root == null) { PUi.add(box, PUi.body(act, "Build the game first: a companion goes beside its pack, so there is nowhere to install one yet."), 0); return; }
-        if (versions.isEmpty()) { PUi.add(box, PUi.body(act, "No companion in the catalog for this game."), 0); return; }
-        PUi.add(box, PUi.small(act, busy ? busyText : versions.size() + (versions.size() == 1 ? " version" : " versions") + " · newest first"), 0);
+        if (loading) {   // the catalog from the network: shown with the app's sliding bar, not said in words
+            android.widget.ProgressBar bar = Strip.card(act);
+            bar.setIndeterminate(true);
+            PUi.add(box, bar, 8);
+            return;
+        }
+        if (loadError != null && versions.isEmpty()) { PUi.add(box, PUi.body(act, "The catalog could not be loaded. Check the connection, then open it again."), 0); return; }
+        if (root == null) { PUi.add(box, PUi.body(act, "Build the game first. Its companion is installed next to the build."), 0); return; }
+        if (versions.isEmpty()) { PUi.add(box, PUi.body(act, "No dual-screen companion for this game yet."), 0); return; }
+        PUi.add(box, PUi.small(act, busy ? busyText : PUi.joined(versions.size() + (versions.size() == 1 ? " version" : " versions"), "newest first")), 0);
         if (activeVersion != null) {
             LinearLayout actions = PUi.row(act);
             android.widget.Button removeBtn = PUi.button(act, "Remove companion", PUi.Kind.QUIET, v -> removeCompanion());
@@ -178,7 +183,8 @@ public final class CompanionVersions {
                 : !installable ? "No checksum, so it cannot be installed. " : isLocal ? "On this device. " : "";
         String line = state + (item.date.isEmpty() ? "" : day(item.date, "d MMM yyyy") + ", ") + size(item.size) + ".";
         String summary = CompanionNotes.summary(item.notes);
-        PUi.Setting s = new PUi.Setting(act, "🖥️", item.version, v -> showVersion(item));
+        PUi.Setting s = new PUi.Setting(act, "", item.version, v -> showVersion(item));
+        Icons.tile((android.widget.TextView) s.view.getChildAt(0), "companion");
         s.value(summary.isEmpty() ? line : line + "\n" + summary);
         if (!isActive) {
             PUi.Kind kind = !isLocal ? PUi.Kind.PRIMARY : PUi.Kind.TONAL;

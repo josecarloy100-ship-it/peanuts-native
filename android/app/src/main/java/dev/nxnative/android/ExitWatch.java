@@ -57,6 +57,10 @@ final class ExitWatch {
     private static volatile File recordFile, runLog, logDir;
     private static volatile String runId, runName;
     private static volatile boolean owned;   // this process wrote the record (a screen restored into a new process did not)
+    private static volatile int safeRung;   // PEANUTS: safe mode (I70/I13): the rung this process's run began at (GameActivity), 0 for a usual start
+
+    /** GameActivity.onCreate, before the record is written: this run is a safe one (I70/I13), at the ladder's rung; the record says so (safe=<rung>) */
+    static void safeStart(int rung) { safeRung = Math.max(0, rung); }
 
     /** GameActivity.onCreate, first: the handler; fresh: a new run starts (not a screen created again, not one restored into a new process), so the record is new */
     static void game(Context c, String id, String name, boolean fresh) {
@@ -72,7 +76,8 @@ final class ExitWatch {
         owned = true;
         try {
             Files.write(recordFile.toPath(), ("v=1\ntitle=" + runId + "\nname=" + oneLine(runName) + "\npid=" + android.os.Process.myPid() + "\nstart=" + System.currentTimeMillis()
-                    + "\nstate=running\n").getBytes(StandardCharsets.UTF_8));
+                    + (safeRung > 0 ? "safe=" + safeRung + "\n" : "") +   // PEANUTS: safe mode (I70/I13): the rung this run began at, for noteSafePlayed
+                    "state=running\n").getBytes(StandardCharsets.UTF_8));
         } catch (IOException ignored) { /* no record: no notice */ }
     }
 
@@ -85,7 +90,7 @@ final class ExitWatch {
     }
 
     /** The player stopped the game (Stop, Back at a start that cannot go on): no notice */
-    static void stopped() { if (owned && recordFile != null) append(recordFile, "state=stopped\n"); }
+    static void stopped() { if (owned && recordFile != null) { append(recordFile, "state=stopped\n"); DriverMatrix.note(recordFile.getParentFile(), runId, true); } }   // PEANUTS: driver matrix (I36): a stop counts a run for the driver the start used
 
     /** An end the game's screen told the player about itself (a screen restored into a new process): the launcher does not tell it again */
     static void shown(Context c) { append(record(c), "shown=1\n"); }
@@ -198,6 +203,7 @@ final class ExitWatch {
 
     // ---- The log's digest (LogDigest, with dm/tools/log_rules.tsv and log_noise.tsv from the APK's assets) ----
     private static List<LogDigest.Row> rules, noise;
+    private static List<Errors.Row> errors;
 
     private static String asset(Context c, String name) throws IOException {
         try (InputStream in = c.getAssets().open(name); ByteArrayOutputStream o = new ByteArrayOutputStream()) {
@@ -213,8 +219,10 @@ final class ExitWatch {
         try {
             synchronized (ExitWatch.class) {
                 if (rules == null) { rules = LogDigest.rules(asset(c, LogDigest.RULES_ASSET)); noise = LogDigest.noise(asset(c, LogDigest.NOISE_ASSET)); }
+                if (errors == null) errors = Errors.table(asset(c, Errors.ASSET));
             }
             LogDigest d = new LogDigest(rules, noise);
+            d.errors = errors;
             d.readTail(log, LogDigest.TAIL_BYTES);
             LogDigest.Verdict v = d.verdict(rec, end.reason, end.status, end.desc, end.background);
             Files.write(digestOf(log).toPath(), d.render(v).getBytes(StandardCharsets.UTF_8));
@@ -256,6 +264,7 @@ final class ExitWatch {
     private static boolean check(MainActivity a) {
         if (showing != null && showing.isShowing() || digesting) return false;
         Map<String, String> rec = read(a);
+        noteSafePlayed(a, rec);   // PEANUTS: safe mode (I70/I13) — before the pending check: a clean end of a ladder start that ran is the rung that worked too
         if (!ExitNotice.pending(rec)) return false;
         int pid = (int) num(rec.get("pid"));
         if (pid > 0 && alive(a, pid)) return true;   // still running
@@ -280,19 +289,35 @@ final class ExitWatch {
                 if (a.isFinishing() || a.isDestroyed()) return;
                 shown(a);
                 File dg = log == null ? null : digestOf(log);
-                String url = v == null ? null : v.docUrl();
+                Errors.Error err = v == null ? null : v.error;   // the catalogue's words for this end (dm/tools/errors.tsv), when the digest named one
+                if (err != null && Errors.fallback(err.id)) err = null;   // a fallback row: ExitNotice's sentence from Android's reason is more exact
+                String url = err != null && !err.doc.isEmpty() ? LogDigest.DOCS_BASE + err.doc : v == null ? null : v.docUrl();
                 String likely = LogDigest.likely(v, end.why);
                 FixFinder.Fix fix = FixOffer.find(a, v, rec);   // "Try: <row>" for this end (FixFinder), on the notice and on What it means
-                AlertDialog.Builder b = new PadFocus.Builder(a).setTitle(ExitNotice.TITLE).setMessage(ExitNotice.message(rec.get("name"), end.why, likely))
+                String text = err != null ? ExitNotice.errorMessage(rec.get("name"), err.player, err.todo, err.id) : ExitNotice.message(rec.get("name"), end.why, likely);
+                // PEANUTS begin: safe mode (I70/I13): this unexpected end counts for the title; a run of a minute or more (the log's last write
+                // minus its start) was a game played and starts the count over. At the limit the notice adds the count's sentence, and the Safe
+                // mode button (below) asks the ladder's question and runs the one plainer start; the rung that worked last rides the sentence
+                File sdir = a.getFilesDir();
+                String sid = rec.get("title");
+                File sCount = sid == null ? null : SafeMode.counter(sdir, sid);
+                boolean played = log != null && num(rec.get("start")) > 0 && log.lastModified() - num(rec.get("start")) >= 60_000;   // Safe mode's rule (I70), and the driver matrix's (I36)
+                Integer died = sCount == null ? null : SafeMode.die(sCount, played);
+                if (died != null) text = text + "\n\n" + SafeMode.what(died, SafeMode.readFixed(sdir, sid));
+                if (sid != null) DriverMatrix.note(sdir, sid, played);   // PEANUTS: driver matrix (I36): the end counts a run, or an early death, for the driver the start used
+                // PEANUTS end
+                AlertDialog.Builder b = new PadFocus.Builder(a).setTitle(ExitNotice.TITLE).setMessage(text)
                         .setPositiveButton("OK", null);
                 FixOffer.add(a, b, fix, rec);
-                if (log != null) b.setNeutralButton("Share log", (d, w) -> a.shareLog(log, dg != null && dg.isFile() ? dg : null));
-                if (v != null && v.rule != null) {
+                if (log != null) b.setNeutralButton("Share log", (d, w) -> dev.peanuts.ui.BuildLogUi.shareLog(a, rec.get("title"), rec.get("name"), log, () -> a.shareLog(log, dg != null && dg.isFile() ? dg : null)));   // PEANUTS: asks between this run and the game's build when it has one (dev.peanuts.ui.BuildLogUi.shareLog)
+                if (v != null && (v.rule != null || err != null)) {
+                    // What it means: the catalogue's cause with the technical line below it (small), or the log rule's meaning with its cause
+                    String meaning = err != null ? err.cause : v.meaning, detail = err != null ? err.tech : v.cause;
                     b.setNegativeButton("What it means", (d, w) -> {
-                        CharSequence msg = ExitNotice.meaningMessage(v.meaning, v.cause);
-                        if (v.cause != null && !v.cause.isEmpty() && v.meaning != null && !v.meaning.isEmpty()) {
+                        CharSequence msg = ExitNotice.meaningMessage(meaning, detail);
+                        if (detail != null && !detail.isEmpty() && meaning != null && !meaning.isEmpty()) {
                             SpannableString ss = new SpannableString(msg);
-                            int start = v.meaning.length() + 2;
+                            int start = meaning.length() + 2;
                             if (start < ss.length()) {
                                 ss.setSpan(new RelativeSizeSpan(0.85f), start, ss.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                                 msg = ss;
@@ -305,9 +330,34 @@ final class ExitWatch {
                         showing = mb.show();
                     });
                 }
+                if (died != null) b.setNegativeButton("Safe mode", (d, w) -> askSafe(a, rec.get("name"), sid, SafeMode.rung(died)));   // PEANUTS: safe mode (I70/I13): the offer takes the button the cause's explanation would have had
                 showing = b.show();
             });
         }, "exit-digest").start();
+    }
+
+    /** PEANUTS: safe mode (I70/I13): the question before the one plainer start — the ladder's rung, what that rung drops, that nothing is
+     *  changed — then MainActivity.launchSafe runs the game at that rung (GameActivity.safeRung rides it into the start) */
+    private static void askSafe(MainActivity a, String name, String id, int rung) {
+        new PadFocus.Builder(a).setTitle("Safe mode")
+                .setMessage(SafeLaunch.ladderMessage(name, rung) + "\n\n" + SafeLaunch.ASK_MESSAGE)
+                .setPositiveButton(SafeLaunch.ASK_YES, (d, w) -> a.launchSafe(id, rung))
+                .setNegativeButton(SafeLaunch.ASK_NO, null).show();
+    }
+
+    /** PEANUTS: safe mode (I70/I13): a start that ran the ladder (its own record says so, safe=<rung>) and got a minute or more in worked — the
+     *  rung is remembered for the next offer's sentence (files/safe-mode/<title ID>.fixed) and taken out of the tried record, so it rides one
+     *  start only. The run's own length is the log's last write minus its start; a record with no log records nothing */
+    private static void noteSafePlayed(MainActivity a, Map<String, String> rec) {
+        if (num(rec.get("safe")) <= 0) return;   // not a safe start: nothing of the ladder to remember
+        int pid = (int) num(rec.get("pid"));
+        if (pid > 0 && alive(a, pid)) return;   // still running: nothing worked yet
+        String id = rec.get("title");
+        long start = num(rec.get("start"));
+        File log = logOf(a, rec);
+        if (id == null || start <= 0 || log == null || log.lastModified() - start < 60_000) return;
+        Integer rung = SafeMode.takeRung(a.getFilesDir(), id);
+        if (rung != null) SafeMode.noteFixed(a.getFilesDir(), id, rung);
     }
 
     /** The game's screen restored into a new process (GameActivity.onCreate): the cause of the end before, when the record has one, else null; marked shown */

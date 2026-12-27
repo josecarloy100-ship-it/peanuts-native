@@ -71,6 +71,9 @@ final class Motion {
     /** Whether the decorative motion runs (scales, stagger, pop, shake): animators are enabled and motion is not reduced */
     static boolean on() { return enabled && !reduced; }
 
+    /** Whether anything animates at all: the fades stay under reduced motion, only the system's animator scale 0 takes them */
+    static boolean fades() { return enabled; }
+
     // ---- Focus and press (a cover's tile) ----
 
     /** A direction is held (key repeat), or no longer: the focus scale snaps while it is, see {@link #focus} */
@@ -303,6 +306,18 @@ final class Motion {
         if (s != 0) d.getWindow().setWindowAnimations(s);
     }
 
+    private static int drawerStyle = -1, drawerStyleReduced = -1;
+
+    /** Settings' drawer of the sections (a phone, SettingsPage): in with a fade from 8 % to the left (ENTER), out the same way (EXIT); the fade alone under
+     *  reduced motion. Found by name as the sheets' are */
+    static void drawer(Dialog d) {
+        if (d == null || d.getWindow() == null) return;
+        Context c = d.getContext();
+        if (drawerStyle < 0) { drawerStyle = id(c, "PeanutsDrawer", "style"); drawerStyleReduced = id(c, "PeanutsDrawerReduced", "style"); }
+        int s = reduced || !enabled ? drawerStyleReduced : drawerStyle;
+        if (s != 0) d.getWindow().setWindowAnimations(s);
+    }
+
     /**
      * Right after a game's activity was started: Home fades out (EXIT) over the game's window, which is black until its first frame, so the launch reads as
      * a fade through black. The system runs it, so a busy main thread during the launch does not hold it. Called when the launch call returned, whether it
@@ -310,6 +325,7 @@ final class Motion {
      */
     @SuppressWarnings("deprecation")   // overrideActivityTransition (API 34) is set by the activity that opens, which is upstream's GameActivity in another process
     static void launched(Activity a) {
+        if (LaunchLift.active(a)) return;   // the cover lifts into the start screen: its own window animation is set (LaunchLift.transition)
         if (fadeOut < 0) { fadeOut = id(a, "peanuts_fade_out", "anim"); hold = id(a, "peanuts_hold", "anim"); }
         if (fadeOut != 0 && hold != 0) a.overridePendingTransition(hold, fadeOut);
     }
